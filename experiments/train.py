@@ -84,6 +84,14 @@ def config():
         'mixture' : 0
     }
 
+    # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
+    # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
+    # (validation always uses multipliers, so that the checkpoint selection criterion stays the same)
+    multipliers_early = dict(multipliers)
+
+    # Number of iterations during which multipliers_early is used (0 to disable)
+    n_iterations_early = 0
+
     # Whether to stop gradients through the targets of the consistency objectives
     detach_targets = False
 
@@ -165,13 +173,14 @@ def config():
 
 @ex.automain
 def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, detach_targets, n_epochs_warmup, validation_criteria_set, validation_criteria_metric,
-                validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
+                multipliers, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
     # Discard read-only types
     learning_rates = list(learning_rates)
     multipliers = dict(multipliers)
+    multipliers_early = dict(multipliers_early)
     harmonics = list(harmonics)
     gpu_ids = list(gpu_ids)
 
@@ -562,6 +571,9 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
             # Increment the batch counter
             batch_count += 1
 
+            # Select the scaling factors for the loss terms of this iteration
+            active = multipliers_early if batch_count <= n_iterations_early else multipliers
+
             if warmup_scheduler.is_active():
                 # Step the learning rate warmup scheduler
                 warmup_scheduler.step()
@@ -620,58 +632,58 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
                 writer.add_scalar('train/loss/supervised', supervised_loss.item(), batch_count)
 
                 # Compute the total loss for this batch
-                total_loss = multipliers['support'] * support_loss + \
-                             multipliers['harmonic'] * harmonic_loss + \
-                             multipliers['sparsity'] * sparsity_loss + \
-                             multipliers['timbre'] * timbre_loss + \
-                             multipliers['geometric'] * geometric_loss + \
-                             multipliers['supervised'] * supervised_loss
+                total_loss = active['support'] * support_loss + \
+                             active['harmonic'] * harmonic_loss + \
+                             active['sparsity'] * sparsity_loss + \
+                             active['timbre'] * timbre_loss + \
+                             active['geometric'] * geometric_loss + \
+                             active['supervised'] * supervised_loss
 
-                if multipliers['overtone']:
+                if active['overtone']:
                     # Compute overtone loss for the batch
                     overtone_loss = compute_overtone_loss(estimate, bins_per_octave)
                     # Log the overtone loss for this batch
                     writer.add_scalar('train/loss/overtone', overtone_loss.item(), batch_count)
                     # Add the overtone loss to the total loss
-                    total_loss += multipliers['overtone'] * overtone_loss
+                    total_loss += active['overtone'] * overtone_loss
 
-                if multipliers['smoothness']:
+                if active['smoothness']:
                     # Compute temporal smoothness loss for the batch
                     smoothness_loss = compute_smoothness_loss(estimate)
                     # Log the temporal smoothness loss for this batch
                     writer.add_scalar('train/loss/smoothness', smoothness_loss.item(), batch_count)
                     # Add the temporal smoothness loss to the total loss
-                    total_loss += multipliers['smoothness'] * smoothness_loss
+                    total_loss += active['smoothness'] * smoothness_loss
 
-                if multipliers['noise']:
+                if active['noise']:
                     # Compute noise-invariance loss for the batch
                     noise_loss = compute_noise_loss(model, audio, logits, detach=detach_targets, **ns_kwargs)
                     # Log the noise-invariance loss for this batch
                     writer.add_scalar('train/loss/noise', noise_loss.item(), batch_count)
                     # Add the noise-invariance loss to the total loss
-                    total_loss += multipliers['noise'] * noise_loss
+                    total_loss += active['noise'] * noise_loss
 
-                if multipliers['vibrato']:
+                if active['vibrato']:
                     # Compute vibrato-equivariance loss for the batch
                     vibrato_loss = compute_vibrato_loss(model, features_db, logits, detach=detach_targets, **vb_kwargs)
                     # Log the vibrato-equivariance loss for this batch
                     writer.add_scalar('train/loss/vibrato', vibrato_loss.item(), batch_count)
                     # Add the vibrato-equivariance loss to the total loss
-                    total_loss += multipliers['vibrato'] * vibrato_loss
+                    total_loss += active['vibrato'] * vibrato_loss
 
-                if multipliers['mixture']:
+                if active['mixture']:
                     # Compute mixture-consistency loss for the batch
                     mixture_loss = compute_mixture_loss(model, audio, logits, **mx_kwargs)
                     # Log the mixture-consistency loss for this batch
                     writer.add_scalar('train/loss/mixture', mixture_loss.item(), batch_count)
                     # Add the mixture-consistency loss to the total loss
-                    total_loss += multipliers['mixture'] * mixture_loss
+                    total_loss += active['mixture'] * mixture_loss
 
                 for key_loss, val_loss in losses.items():
                     # Log the model loss for this batch
                     writer.add_scalar(f'train/loss/{key_loss}', val_loss.item(), batch_count)
                     # Add the model loss to the total loss
-                    total_loss += multipliers.get(key_loss, 1) * val_loss
+                    total_loss += active.get(key_loss, 1) * val_loss
 
                 # Log the total loss for this batch
                 writer.add_scalar('train/loss/total', total_loss.item(), batch_count)
