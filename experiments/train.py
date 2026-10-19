@@ -84,6 +84,11 @@ def config():
         'mixture' : 0
     }
 
+    # Maximum fraction (of the number of frames) by which each additional source combined into a
+    # mixture (multipliers.mixture) may be randomly delayed (0 to disable, i.e. all sources start
+    # at the same time, as in the original implementation)
+    mixture_shift = 0
+
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
     # (validation always uses multipliers, so that the checkpoint selection criterion stays the same)
@@ -173,7 +178,7 @@ def config():
 
 @ex.automain
 def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -557,7 +562,9 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
     # Set keyword arguments for mixtures of batch entries
     mx_kwargs = {
         'max_sources' : 3,
-        'max_attenuation' : 12
+        'max_attenuation' : 12,
+        'max_delay_frac' : mixture_shift,
+        'hop_length' : hop_length
     }
 
     ##############################
