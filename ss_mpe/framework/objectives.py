@@ -12,6 +12,7 @@ __all__ = [
     'sample_random_equalization',
     'sample_parabolic_equalization',
     'sample_gaussian_equalization',
+    'sample_eq_tilt',
     'compute_timbre_loss',
     'compute_geometric_loss',
     'compute_supervised_loss',
@@ -180,7 +181,47 @@ def sample_gaussian_equalization(n_bins, batch_size=1, max_A=0.25, max_std_dev=N
     return curves
 
 
-def apply_random_eq(features, hcqt, eq_fn, **eq_kwargs):
+def sample_eq_tilt(n_bins, batch_size=1, max_db=0.0, bins_per_octave=60, device=None):
+    """
+    Randomly sample a linear (in octaves) dB tilt per batch entry: a pivot bin and a slope,
+    clamped to +/- one octave from the pivot so no bin is shifted by more than the slope.
+
+    Parameters
+    ----------
+    n_bins : int
+      Number of frequency bins spanned by the curve
+    batch_size : int
+      Number of curves to sample
+    max_db : float
+      Maximum magnitude of the sampled slope (dB per octave)
+    bins_per_octave : int
+      Number of bins spanned by one octave
+    device : string
+      Device on which to initialize curves
+
+    Returns
+    ----------
+    tilt : Tensor (B x F)
+      Additive shift, in rescaled-decibel units (i.e. dB / 80), to apply to equalized features
+    """
+
+    # Randomly sample a pivot bin and a slope (dB per octave) for each curve in batch
+    pivot = torch.randint(0, n_bins, size=(batch_size, 1), device=device).float()
+    slope = max_db * (2 * torch.rand(size=(batch_size, 1), device=device) - 1)
+
+    # Create a Tensor of indices for frequency bins of each curve
+    idcs = torch.arange(n_bins, device=device).repeat((batch_size, 1))
+
+    # Normalize distance from pivot in octaves, clamped to +/- 1 octave so the tilt saturates
+    octave_dist = torch.clamp((idcs - pivot) / bins_per_octave, min=-1, max=1)
+
+    # Convert dB tilt to an additive shift in rescaled-decibel units (80 dB floor, as in HCQT.rescale_decibels)
+    tilt = slope * octave_dist / 80
+
+    return tilt
+
+
+def apply_random_eq(features, hcqt, eq_fn, use_eq_tilt=False, tilt_max_db=0.0, **eq_kwargs):
     # Obtain dimensionality of features and appropriate device
     (B, H, K, _), device = features.size(), features.device
 
@@ -220,12 +261,23 @@ def apply_random_eq(features, hcqt, eq_fn, **eq_kwargs):
     # Apply sampled equalization curves to the batch and clamp features
     equalized_features = torch.clip(equalization * features, min=0, max=1)
 
+    if use_eq_tilt and tilt_max_db > 0:
+        # Randomly sample a linear dB tilt curve (independent of the equalization curve above) for each batch entry
+        tilt_curves = sample_eq_tilt(n_total_bins, batch_size=B, max_db=tilt_max_db,
+                                     bins_per_octave=bins_per_octave, device=device)
+        # Map the tilt curve onto frequency bins the same way as the equalization curve
+        tilt = tilt_curves[equalization_idcs].view(B, H, K, -1)
+        # Add the tilt on top of the equalized features and re-clamp, but leave bins already at the floor (silence) untouched
+        equalized_features = torch.where(equalized_features == 0, equalized_features,
+                                         torch.clip(equalized_features + tilt, min=0, max=1))
+
     return equalized_features
 
 
-def compute_timbre_loss(model, features, embeddings, eq_fn, detach=False, **eq_kwargs):
+def compute_timbre_loss(model, features, embeddings, eq_fn, detach=False, use_eq_tilt=False, tilt_max_db=0.0, **eq_kwargs):
     # Perform random equalizations on batch of features
-    equalized_features = apply_random_eq(features, model.hcqt, eq_fn, **eq_kwargs)
+    equalized_features = apply_random_eq(features, model.hcqt, eq_fn, use_eq_tilt=use_eq_tilt,
+                                         tilt_max_db=tilt_max_db, **eq_kwargs)
 
     # Process equalized features with provided model
     equalization_embeddings = model(equalized_features)[0]

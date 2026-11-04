@@ -89,6 +89,12 @@ def config():
     # at the same time, as in the original implementation)
     mixture_shift = 0
 
+    # Whether to add a random linear dB tilt (pivot + slope, clamped to +/- one octave) on top of
+    # the existing Gaussian equalization used for the timbre-invariance loss (multipliers.timbre).
+    # The slope magnitude is estimated (not tuned) from the NSynth training split before training
+    # starts; disabled (False) reproduces the original equalization exactly.
+    use_eq_tilt = False
+
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
     # (validation always uses multipliers, so that the checkpoint selection criterion stays the same)
@@ -176,9 +182,101 @@ def config():
     ex.observers.append(FileStorageObserver(root_dir))
 
 
+# Fixed parameters for estimating the EQ tilt slope (use_eq_tilt); not meant to be tuned per
+# experiment (see research/impl/imp13_b3_eqtilt.md, "a の決め方"). Chosen before seeing results.
+EQ_TILT_N_TRACKS = 1000
+EQ_TILT_SEED = 0
+EQ_TILT_PERCENTILE = 95
+EQ_TILT_MAX_CAP_DB = 40
+EQ_TILT_V_THRESH = 0.5
+EQ_TILT_BATCH_SIZE = 16
+EQ_TILT_APRE_PATH = os.path.join('/', 'workspace', 'logs', 'auto', 'imp13_b3_eqtilt_apre.md')
+
+
+def estimate_eq_tilt_max_db(model, dataset, bins_per_octave, device, n_tracks=EQ_TILT_N_TRACKS,
+                             seed=EQ_TILT_SEED, percentile=EQ_TILT_PERCENTILE, max_cap_db=EQ_TILT_MAX_CAP_DB,
+                             v_thresh=EQ_TILT_V_THRESH, batch_size=EQ_TILT_BATCH_SIZE):
+    """
+    Estimate the maximum EQ tilt slope (dB per octave, see sample_eq_tilt) from a random (seeded)
+    sample of tracks of the provided dataset (intended to be the NSynth training split), using
+    only the first-harmonic HCQT channel of the audio (no pitch labels).
+
+    Takes the specified percentile of |dB(k + bins_per_octave) - dB(k)|, over all bins k (and all
+    frames) where the rescaled-decibel feature value at k is at least v_thresh, across the tracks.
+    """
+
+    # Deterministically sample track indices without replacement (audio only, no pitch labels used)
+    rng = np.random.RandomState(seed)
+    n_tracks = min(n_tracks, len(dataset.tracks))
+    track_idcs = rng.choice(len(dataset.tracks), size=n_tracks, replace=False)
+
+    was_training = model.training
+    model.eval()
+
+    diffs = []
+
+    with torch.no_grad():
+        for start in range(0, len(track_idcs), batch_size):
+            batch_idcs = track_idcs[start:start + batch_size]
+            audio = torch.stack([dataset[int(i)][constants.KEY_AUDIO] for i in batch_idcs]).to(device)
+
+            # Extract first-harmonic rescaled-decibel features, as used by the timbre loss
+            features_db_1 = model.get_all_features(audio)['db_1']
+
+            # Compare each bin to the bin one octave above it
+            v_lo = features_db_1[..., :-bins_per_octave, :]
+            v_hi = features_db_1[..., bins_per_octave:, :]
+
+            # Only consider bins with a (rescaled-decibel) value of at least v_thresh
+            mask = v_lo >= v_thresh
+            if mask.any():
+                diff_db = 80.0 * (v_hi - v_lo).abs()
+                diffs.append(diff_db[mask].flatten().cpu())
+
+    if was_training:
+        model.train()
+
+    if not diffs:
+        raise RuntimeError('estimate_eq_tilt_max_db: no bins exceeded the activity threshold')
+
+    diffs = torch.cat(diffs).numpy()
+    a_raw = float(np.percentile(diffs, percentile))
+    a = min(a_raw, max_cap_db)
+
+    stats = {
+        'n_tracks': int(n_tracks),
+        'n_bins_sampled': int(diffs.size),
+        'percentile': percentile,
+        'v_thresh': v_thresh,
+        'a_raw_db': a_raw,
+        'max_cap_db': max_cap_db,
+        'capped': bool(a_raw > max_cap_db),
+        'a_db': a,
+    }
+
+    return a, stats
+
+
+def write_eq_tilt_apre(stats, path=EQ_TILT_APRE_PATH):
+    # Record a's computation (before training starts) for research/impl/imp13_b3_eqtilt.md; a
+    # failure to write this record is non-fatal and should not abort training
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w') as f:
+            f.write('# imp13_b3_eqtilt: a (EQ tilt slope) の計算根拠\n\n')
+            f.write(f"- サンプル数(track数): {stats['n_tracks']}\n")
+            f.write(f"- しきい値 v >= {stats['v_thresh']} を満たすビン数: {stats['n_bins_sampled']}\n")
+            f.write(f"- {stats['percentile']} パーセンタイル点(生の値): {stats['a_raw_db']:.4f} dB\n")
+            f.write(f"- 上限: {stats['max_cap_db']} dB\n")
+            f.write(f"- 上限を超えたか: {stats['capped']}\n")
+            f.write(f"- 採用した a: {stats['a_db']:.4f} dB\n")
+    except OSError as e:
+        warnings.warn(f'Failed to write eq tilt a record to {path}: {e}', RuntimeWarning)
+
+
 @ex.automain
 def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -309,6 +407,14 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
                         num_workers=n_workers,
                         pin_memory=True,
                         drop_last=True)
+
+    # Estimate the EQ tilt slope from the NSynth training split before training starts (audio
+    # only, no pitch labels used). Disabled entirely, including this computation, by default.
+    if use_eq_tilt:
+        tilt_max_db, eq_tilt_stats = estimate_eq_tilt_max_db(model, nsynth_stems_train, bins_per_octave, device)
+        write_eq_tilt_apre(eq_tilt_stats)
+    else:
+        tilt_max_db = 0.0
 
     # Instantiate NSynth validation split for validation
     nsynth_val = NSynth(base_dir=nsynth_base_dir,
@@ -622,7 +728,8 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
                 writer.add_scalar('train/loss/sparsity', sparsity_loss.item(), batch_count)
 
                 # Compute timbre-invariance loss for the batch
-                timbre_loss = compute_timbre_loss(model, features_db, logits, eq_fn, detach=detach_targets, **eq_kwargs)
+                timbre_loss = compute_timbre_loss(model, features_db, logits, eq_fn, detach=detach_targets,
+                                                  use_eq_tilt=use_eq_tilt, tilt_max_db=tilt_max_db, **eq_kwargs)
                 # Log the timbre-invariance loss for this batch
                 writer.add_scalar('train/loss/timbre', timbre_loss.item(), batch_count)
 
