@@ -696,7 +696,82 @@ def compute_vibrato_loss(model, features, embeddings, max_depth, min_rate, max_r
     return vibrato_loss
 
 
-def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuation=12, max_delay_frac=0, hop_length=None):
+def clean_salience(salience, bins_per_octave=60, harmonics=(2, 3, 4), tolerance=1, gamma=0.8, max_picks=10):
+    """
+    Attenuate the overtone positions of the most prominent local maxima in each frame, following
+    the same iterative pick-and-suppress rule as rel_cancel (scripts/rel_cancel_eval.py::pick_sequence),
+    while leaving the picked (fundamental) bins themselves untouched at their original value.
+
+    Parameters
+    ----------
+    salience : Tensor (B x F x T)
+      Batch of (sigmoid) pitch salience activations
+    bins_per_octave : int
+      Number of frequency bins per octave
+    harmonics : tuple of int
+      Overtones (multiples of fundamental) to attenuate
+    tolerance : int
+      Number of neighboring bins (each side) attenuated around each overtone position
+    gamma : float
+      Attenuation factor applied at each overtone position (multiplied by (1 - gamma))
+    max_picks : int
+      Maximum number of local maxima picked (and suppressed) per frame
+
+    Returns
+    ----------
+    cleaned : Tensor (B x F x T)
+      Copy of salience with overtone positions of picked local maxima attenuated
+    """
+
+    B, n_bins, T = salience.size()
+    device = salience.device
+
+    # Bin offsets corresponding to each overtone
+    offsets = [round(bins_per_octave * math.log2(h)) for h in harmonics]
+
+    # Local maxima only (strict comparison, edges padded with zero so edge peaks are counted too),
+    # matching timbre_trap.utils.filter_non_peaks
+    padded = F.pad(salience, (0, 0, 1, 1))
+    is_peak = (padded[:, 1:-1] > padded[:, :-2]) & (padded[:, 1:-1] > padded[:, 2:])
+    r = torch.where(is_peak, salience, torch.zeros_like(salience))
+
+    cleaned = salience.clone()
+    picked = torch.zeros_like(salience, dtype=torch.bool)
+
+    # Flatten batch and time into a single column dimension; each (batch, frame) column is
+    # picked and suppressed independently, as in pick_sequence's per-frame iteration
+    r = r.permute(1, 0, 2).reshape(n_bins, B * T)
+    cleaned = cleaned.permute(1, 0, 2).reshape(n_bins, B * T)
+    picked = picked.permute(1, 0, 2).reshape(n_bins, B * T)
+    cols = torch.arange(B * T, device=device)
+
+    for _ in range(max_picks):
+        v, p = r.max(dim=0)
+        active = v > 0
+        if not torch.any(active):
+            break
+
+        a_cols, a_p = cols[active], p[active]
+        # Mark the picked bin so it is never re-selected, and keeps its picked-time value below
+        picked[a_p, a_cols] = True
+        r[a_p, a_cols] = 0.0
+
+        for o in offsets:
+            for d in range(-tolerance, tolerance + 1):
+                q = a_p + o + d
+                ok = (q >= 0) & (q < n_bins)
+                q_ok, c_ok = q[ok], a_cols[ok]
+                # Bins already picked as a fundamental are left at their picked-time value
+                keep = ~picked[q_ok, c_ok]
+                q_ok, c_ok = q_ok[keep], c_ok[keep]
+                r[q_ok, c_ok] *= (1.0 - gamma)
+                cleaned[q_ok, c_ok] *= (1.0 - gamma)
+
+    return cleaned.reshape(n_bins, B, T).permute(1, 0, 2)
+
+
+def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuation=12, max_delay_frac=0,
+                         hop_length=None, clean_target=False):
     """
     Compute BCE between activations for mixtures of the batch and the
     maximum of the activations produced for the individual sources.
@@ -719,6 +794,10 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
       (0 to disable, i.e. all sources start at the same time as before)
     hop_length : int or None
       Number of audio samples between frames, required if max_delay_frac > 0
+    clean_target : bool
+      Whether to attenuate each source's own overtone positions (see clean_salience) before
+      combining the individual activations into the mixture target (False reproduces the
+      original target exactly)
 
     Returns
     ----------
@@ -731,6 +810,10 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
 
     # Individual source activations serve as fixed targets
     salience = torch.sigmoid(embeddings).detach()
+
+    if clean_target:
+        # Attenuate each source's own overtone positions before combining into the mixture target
+        salience = clean_salience(salience)
 
     # Determine number of frames spanned by the targets
     n_frames = salience.size(-1)

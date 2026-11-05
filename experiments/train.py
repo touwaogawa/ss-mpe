@@ -95,6 +95,11 @@ def config():
     # starts; disabled (False) reproduces the original equalization exactly.
     use_eq_tilt = False
 
+    # Whether to attenuate the overtone positions (2nd/3rd/4th harmonic, +/- 1 bin) of each source's
+    # own salience before combining individual activations into the mixture target
+    # (multipliers.mixture). Disabled (False) reproduces the original target exactly.
+    use_clean_target = False
+
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
     # (validation always uses multipliers, so that the checkpoint selection criterion stays the same)
@@ -276,7 +281,7 @@ def write_eq_tilt_apre(stats, path=EQ_TILT_APRE_PATH):
 
 @ex.automain
 def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, use_clean_target, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -670,7 +675,8 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
         'max_sources' : 3,
         'max_attenuation' : 12,
         'max_delay_frac' : mixture_shift,
-        'hop_length' : hop_length
+        'hop_length' : hop_length,
+        'clean_target' : use_clean_target
     }
 
     ##############################
