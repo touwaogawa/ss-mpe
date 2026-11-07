@@ -95,6 +95,12 @@ def config():
     # starts; disabled (False) reproduces the original equalization exactly.
     use_eq_tilt = False
 
+    # Fixed value (dB/octave) to use as the EQ tilt slope magnitude instead of estimating it from
+    # the NSynth training split (None to keep estimating it, as imp13 does). Only has an effect
+    # when use_eq_tilt is True. Unlike the estimated value, a fixed value is not clamped to
+    # EQ_TILT_MAX_CAP_DB (see research/impl/imp16_b3_eqtilt_a47.md).
+    eq_tilt_max_db = None
+
     # Whether to attenuate the overtone positions (2nd/3rd/4th harmonic, +/- 1 bin) of each source's
     # own salience before combining individual activations into the mixture target
     # (multipliers.mixture). Disabled (False) reproduces the original target exactly.
@@ -195,7 +201,7 @@ EQ_TILT_PERCENTILE = 95
 EQ_TILT_MAX_CAP_DB = 40
 EQ_TILT_V_THRESH = 0.5
 EQ_TILT_BATCH_SIZE = 16
-EQ_TILT_APRE_PATH = os.path.join('/', 'workspace', 'logs', 'auto', 'imp13_b3_eqtilt_apre.md')
+EQ_TILT_APRE_DIR = os.path.join('/', 'workspace', 'logs', 'auto')
 
 
 def estimate_eq_tilt_max_db(model, dataset, bins_per_octave, device, n_tracks=EQ_TILT_N_TRACKS,
@@ -262,26 +268,49 @@ def estimate_eq_tilt_max_db(model, dataset, bins_per_octave, device, n_tracks=EQ
     return a, stats
 
 
-def write_eq_tilt_apre(stats, path=EQ_TILT_APRE_PATH):
-    # Record a's computation (before training starts) for research/impl/imp13_b3_eqtilt.md; a
-    # failure to write this record is non-fatal and should not abort training
+def eq_tilt_apre_path(ex_name, dir=EQ_TILT_APRE_DIR):
+    return os.path.join(dir, f'{ex_name}_apre.md')
+
+
+def resolve_eq_tilt_max_db(eq_tilt_max_db, estimate_fn):
+    """
+    Decide the EQ tilt slope (dB/octave, see sample_eq_tilt) to use. If eq_tilt_max_db is not
+    None, use it as-is (estimate_fn is not called, and EQ_TILT_MAX_CAP_DB is not applied, see
+    research/impl/imp16_b3_eqtilt_a47.md). Otherwise call estimate_fn() (the NSynth-based
+    estimate, as imp13 does). Returns (tilt_max_db, stats), where stats is always a dict suitable
+    for write_eq_tilt_apre. estimate_fn is injected so this can be unit-tested
+    (scripts/smoke_objectives.py) without running the NSynth-based estimation.
+    """
+    if eq_tilt_max_db is not None:
+        return float(eq_tilt_max_db), {'fixed_a_db': float(eq_tilt_max_db)}
+    return estimate_fn()
+
+
+def write_eq_tilt_apre(stats, path):
+    # Record a's computation (before training starts) for research/impl/imp13_b3_eqtilt.md and
+    # research/impl/imp16_b3_eqtilt_a47.md; a failure to write this record is non-fatal and
+    # should not abort training
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
         with open(path, 'w') as f:
-            f.write('# imp13_b3_eqtilt: a (EQ tilt slope) の計算根拠\n\n')
-            f.write(f"- サンプル数(track数): {stats['n_tracks']}\n")
-            f.write(f"- しきい値 v >= {stats['v_thresh']} を満たすビン数: {stats['n_bins_sampled']}\n")
-            f.write(f"- {stats['percentile']} パーセンタイル点(生の値): {stats['a_raw_db']:.4f} dB\n")
-            f.write(f"- 上限: {stats['max_cap_db']} dB\n")
-            f.write(f"- 上限を超えたか: {stats['capped']}\n")
-            f.write(f"- 採用した a: {stats['a_db']:.4f} dB\n")
+            if 'fixed_a_db' in stats:
+                f.write('# EQ tilt slope (a) の計算根拠\n\n')
+                f.write(f"- 固定値を使った: {stats['fixed_a_db']:.4f}\n")
+            else:
+                f.write('# EQ tilt slope (a) の計算根拠\n\n')
+                f.write(f"- サンプル数(track数): {stats['n_tracks']}\n")
+                f.write(f"- しきい値 v >= {stats['v_thresh']} を満たすビン数: {stats['n_bins_sampled']}\n")
+                f.write(f"- {stats['percentile']} パーセンタイル点(生の値): {stats['a_raw_db']:.4f} dB\n")
+                f.write(f"- 上限: {stats['max_cap_db']} dB\n")
+                f.write(f"- 上限を超えたか: {stats['capped']}\n")
+                f.write(f"- 採用した a: {stats['a_db']:.4f} dB\n")
     except OSError as e:
         warnings.warn(f'Failed to write eq tilt a record to {path}: {e}', RuntimeWarning)
 
 
 @ex.automain
-def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, use_clean_target, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
+                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, use_clean_target, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -413,11 +442,14 @@ def train_model(checkpoint_path, max_epochs, checkpoint_interval, validation_str
                         pin_memory=True,
                         drop_last=True)
 
-    # Estimate the EQ tilt slope from the NSynth training split before training starts (audio
-    # only, no pitch labels used). Disabled entirely, including this computation, by default.
+    # Determine the EQ tilt slope before training starts: eq_tilt_max_db (None by default) fixes
+    # it directly, otherwise it is estimated from the NSynth training split (audio only, no pitch
+    # labels used). Disabled entirely, including this computation, by default (use_eq_tilt=False).
     if use_eq_tilt:
-        tilt_max_db, eq_tilt_stats = estimate_eq_tilt_max_db(model, nsynth_stems_train, bins_per_octave, device)
-        write_eq_tilt_apre(eq_tilt_stats)
+        tilt_max_db, eq_tilt_stats = resolve_eq_tilt_max_db(
+            eq_tilt_max_db,
+            estimate_fn=lambda: estimate_eq_tilt_max_db(model, nsynth_stems_train, bins_per_octave, device))
+        write_eq_tilt_apre(eq_tilt_stats, path=eq_tilt_apre_path(ex_name))
     else:
         tilt_max_db = 0.0
 
