@@ -771,7 +771,7 @@ def clean_salience(salience, bins_per_octave=60, harmonics=(2, 3, 4), tolerance=
 
 
 def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuation=12, max_delay_frac=0,
-                         hop_length=None, clean_target=False):
+                         hop_length=None, clean_target=False, ground_truth=None):
     """
     Compute BCE between activations for mixtures of the batch and the
     maximum of the activations produced for the individual sources.
@@ -798,6 +798,10 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
       Whether to attenuate each source's own overtone positions (see clean_salience) before
       combining the individual activations into the mixture target (False reproduces the
       original target exactly)
+    ground_truth : Tensor (B x F x T) or None
+      Ground-truth activations of each batch entry; if provided, they replace the model's own
+      (detached) activations as the per-source targets, so that the mixture target is the union of
+      the pitches actually played by the combined sources (None reproduces the original target exactly)
 
     Returns
     ----------
@@ -811,7 +815,10 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
     # Individual source activations serve as fixed targets
     salience = torch.sigmoid(embeddings).detach()
 
-    if clean_target:
+    if ground_truth is not None:
+        # Use the ground-truth activations of each source instead (label-supervised mixture target)
+        salience = ground_truth.to(salience.dtype).detach()
+    elif clean_target:
         # Attenuate each source's own overtone positions before combining into the mixture target
         salience = clean_salience(salience)
 

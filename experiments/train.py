@@ -106,6 +106,12 @@ def config():
     # (multipliers.mixture). Disabled (False) reproduces the original target exactly.
     use_clean_target = False
 
+    # Whether the mixture target (multipliers.mixture) is built from the ground-truth activations of
+    # each source (the union of the pitches actually played) instead of the model's own activations.
+    # This uses pitch labels (NSynth annotations) during training. Disabled (False) reproduces the
+    # original self-supervised target exactly. Takes precedence over use_clean_target.
+    use_label_mixture = False
+
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
     # (validation always uses multipliers, so that the checkpoint selection criterion stays the same)
@@ -310,7 +316,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, use_clean_target, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, use_clean_target, use_label_mixture, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -825,7 +831,9 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
 
                 if active['mixture']:
                     # Compute mixture-consistency loss for the batch
-                    mixture_loss = compute_mixture_loss(model, audio, logits, **mx_kwargs)
+                    mixture_loss = compute_mixture_loss(model, audio, logits,
+                                                        ground_truth=psuedo_ground_truth if use_label_mixture else None,
+                                                        **mx_kwargs)
                     # Log the mixture-consistency loss for this batch
                     writer.add_scalar('train/loss/mixture', mixture_loss.item(), batch_count)
                     # Add the mixture-consistency loss to the total loss
