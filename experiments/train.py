@@ -101,6 +101,15 @@ def config():
     # EQ_TILT_MAX_CAP_DB (see research/impl/imp16_b3_eqtilt_a47.md).
     eq_tilt_max_db = None
 
+    # Shape of the equalization curve sampled for the timbre-invariance loss (multipliers.timbre):
+    # 'gaussian' (default, reproduces the original equalization exactly) or 'parabolic' (uses
+    # sample_parabolic_equalization instead; see research/impl/imp23_b3_parabolic_eq.md)
+    eq_type = 'gaussian'
+
+    # Opening multiplier ('p' in sample_parabolic_equalization) for the parabolic curve; only
+    # has an effect when eq_type is 'parabolic'
+    eq_pointiness = 2
+
     # Whether to attenuate the overtone positions (2nd/3rd/4th harmonic, +/- 1 bin) of each source's
     # own salience before combining individual activations into the mixture target
     # (multipliers.mixture). Disabled (False) reproduces the original target exactly.
@@ -292,6 +301,20 @@ def resolve_eq_tilt_max_db(eq_tilt_max_db, estimate_fn):
     return estimate_fn()
 
 
+def select_eq_fn(eq_type, eq_pointiness, bins_per_octave):
+    """
+    Select the equalization sampling function and keyword arguments used by the
+    timbre-invariance loss (multipliers.timbre). eq_type='gaussian' (the default) reproduces the
+    original equalization exactly; eq_type='parabolic' uses sample_parabolic_equalization with
+    pointiness=eq_pointiness instead (see research/impl/imp23_b3_parabolic_eq.md). Factored out
+    so it can be unit-tested (scripts/smoke_objectives.py) without running train_model.
+    """
+    if eq_type == 'parabolic':
+        return sample_parabolic_equalization, {'pointiness': eq_pointiness}
+
+    return sample_gaussian_equalization, {'max_A': 0.375, 'max_std_dev': 2 * bins_per_octave, 'fixed_shape': False}
+
+
 def write_eq_tilt_apre(stats, path):
     # Record a's computation (before training starts) for research/impl/imp13_b3_eqtilt.md and
     # research/impl/imp16_b3_eqtilt_a47.md; a failure to write this record is non-fatal and
@@ -316,7 +339,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, use_clean_target, use_label_mixture, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -630,32 +653,9 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
         'std_dev' : std_dev
     }
 
-    # Pointiness for parabolic equalization
-    pointiness = 5
-
-    # Set keyword arguments for parabolic equalization
-    parabolic_kwargs = {
-        'pointiness' : pointiness
-    }
-
-    # Maximum amplitude for Gaussian equalization
-    max_A = 0.375
-
-    # Maximum standard deviation for Gaussian equalization
-    max_std_dev = 2 * bins_per_octave
-
-    # Whether to sample fixed rather than varied shapes
-    fixed_shape = False
-
-    # Set keyword arguments for Gaussian equalization
-    gaussian_kwargs = {
-        'max_A' : max_A,
-        'max_std_dev' : max_std_dev,
-        'fixed_shape' : fixed_shape
-    }
-
-    # Set equalization type and corresponding parameter values
-    eq_fn, eq_kwargs = sample_gaussian_equalization, gaussian_kwargs
+    # Set equalization type and corresponding parameter values (eq_type='gaussian', the default,
+    # reproduces the original equalization exactly; see research/impl/imp23_b3_parabolic_eq.md)
+    eq_fn, eq_kwargs = select_eq_fn(eq_type, eq_pointiness, bins_per_octave)
 
     ####################
     ## GEOMETRIC LOSS ##
