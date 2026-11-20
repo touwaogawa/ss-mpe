@@ -81,7 +81,8 @@ def config():
         'smoothness' : 0,
         'noise' : 0,
         'vibrato' : 0,
-        'mixture' : 0
+        'mixture' : 0,
+        'distill' : 0
     }
 
     # Maximum fraction (of the number of frames) by which each additional source combined into a
@@ -120,6 +121,11 @@ def config():
     # This uses pitch labels (NSynth annotations) during training. Disabled (False) reproduces the
     # original self-supervised target exactly. Takes precedence over use_clean_target.
     use_label_mixture = False
+
+    # Paths to frozen teacher model checkpoints for self-distillation (multipliers.distill); their
+    # sigmoid outputs are averaged to form the distillation target. None (default) disables
+    # distillation entirely, including loading the teachers (see research/impl/imp28_b3_eqtilt_a47_distill.md)
+    distill_teacher_paths = None
 
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
@@ -339,7 +345,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, distill_teacher_paths, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -416,6 +422,24 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
 
     # Add model to primary device
     model = model.to(device)
+
+    ########################
+    ## DISTILLATION SETUP ##
+    ########################
+
+    # Load frozen teacher models for self-distillation (multipliers.distill); disabled (None) by
+    # default, in which case no teacher is loaded and no extra forward pass occurs during training
+    # (see research/impl/imp28_b3_eqtilt_a47_distill.md)
+    teacher_models = list()
+
+    if distill_teacher_paths is not None:
+        for teacher_path in distill_teacher_paths:
+            # Load teacher model and freeze it entirely
+            teacher_model = SS_MPE.load(teacher_path, device=device)
+            teacher_model = teacher_model.to(device)
+            teacher_model.eval()
+            teacher_model.requires_grad_(False)
+            teacher_models.append(teacher_model)
 
     ##############
     ## DATASETS ##
@@ -838,6 +862,18 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                     writer.add_scalar('train/loss/mixture', mixture_loss.item(), batch_count)
                     # Add the mixture-consistency loss to the total loss
                     total_loss += active['mixture'] * mixture_loss
+
+                if active['distill'] and len(teacher_models):
+                    with torch.no_grad():
+                        # Average the (frozen) teachers' sigmoid activations to form the distillation target
+                        teacher_target = torch.stack([torch.sigmoid(teacher(features_db)[0])
+                                                      for teacher in teacher_models]).mean(dim=0)
+                    # Compute self-distillation BCE loss of the student w.r.t. the averaged teacher target
+                    distill_loss = compute_supervised_loss(logits, teacher_target)
+                    # Log the self-distillation loss for this batch
+                    writer.add_scalar('train/loss/distill', distill_loss.item(), batch_count)
+                    # Add the self-distillation loss to the total loss
+                    total_loss += active['distill'] * distill_loss
 
                 for key_loss, val_loss in losses.items():
                     # Log the model loss for this batch
