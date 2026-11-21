@@ -20,6 +20,7 @@ __all__ = [
     'compute_smoothness_loss',
     'compute_noise_loss',
     'compute_vibrato_loss',
+    'clean_salience_by_residual',
     'compute_mixture_loss'
 ]
 
@@ -770,8 +771,124 @@ def clean_salience(salience, bins_per_octave=60, harmonics=(2, 3, 4), tolerance=
     return cleaned.reshape(n_bins, B, T).permute(1, 0, 2)
 
 
+def clean_salience_by_residual(salience, audio, midi_freqs, sample_rate, hop_length,
+                               n_fft=4096, threshold=0.5, chunk_size=256):
+    """
+    Remove activation peaks whose periodicity is not needed to explain each entry's own audio.
+
+    For the set S of peaks (>= threshold) in a frame, the residual left by cascaded comb filters is
+    R(S) = sum_v A(v) prod_{p in S} (1 - cos(2 pi v / f_p)) / sum_v A(v), where A is the STFT magnitude.
+    The contribution of a peak is D(q) = 1 - R(S) / R(S without q). The peak with the smallest D is
+    removed while that D is <= 0, and each removed peak is set to zero from valley to valley.
+
+    Parameters
+    ----------
+    salience : Tensor (B x F x T)
+      Batch of (sigmoid) pitch salience activations, one source per entry
+    audio : Tensor (B x 1 x N)
+      Audio of each source
+    midi_freqs : ndarray or Tensor (F)
+      MIDI pitch of each frequency bin
+    sample_rate : int
+      Sampling rate of the audio
+    hop_length : int
+      Number of audio samples between frames
+    n_fft : int
+      Length of the Fourier transform used for the residual
+    threshold : float
+      Minimum activation of a peak
+    chunk_size : int
+      Number of frames processed at once (only affects memory use)
+
+    Returns
+    ----------
+    cleaned : Tensor (B x F x T)
+      Copy of salience with unnecessary peaks removed
+    """
+
+    B, n_bins, n_frames = salience.size()
+    device = salience.device
+
+    with torch.no_grad(), torch.autocast(device_type=device.type, enabled=False):
+        window = torch.hann_window(n_fft, device=device)
+        magnitude = torch.stft(audio.squeeze(1).float(), n_fft, hop_length, window=window, return_complex=True).abs()
+        T = min(n_frames, magnitude.size(-1))
+
+        # Comb filter response of each candidate pitch at each frequency of the spectrum
+        spectrum_freqs = torch.fft.rfftfreq(n_fft, 1 / sample_rate, device=device, dtype=torch.float64)
+        pitch_freqs = 440.0 * 2 ** ((torch.as_tensor(midi_freqs, device=device, dtype=torch.float64) - 69) / 12)
+        comb = (1 - torch.cos(2 * math.pi * spectrum_freqs.unsqueeze(0) / pitch_freqs.unsqueeze(1))).float()
+
+        # Flatten batch and time into a single column dimension
+        n_cols = B * T
+        y = salience[..., :T].float().permute(0, 2, 1).reshape(n_cols, n_bins)
+        amplitude = magnitude[..., :T].permute(0, 2, 1).reshape(n_cols, -1)
+
+        # Local maxima (left strict, right non-strict, so that saturated plateaus keep one peak)
+        padded = F.pad(y, (1, 1), value=-1.0)
+        is_peak = (padded[:, 1:-1] > padded[:, :-2]) & (padded[:, 1:-1] >= padded[:, 2:]) & (y >= threshold)
+
+        # First and last bin of the mountain around each bin
+        bin_idx = torch.arange(n_bins, device=device).expand(n_cols, -1)
+        left_stop = torch.ones_like(is_peak)
+        left_stop[:, 1:] = y[:, :-1] > y[:, 1:]
+        left = torch.where(left_stop, bin_idx, torch.zeros_like(bin_idx)).cummax(dim=1).values
+        right_stop = torch.ones_like(is_peak)
+        right_stop[:, :-1] = y[:, 1:] > y[:, :-1]
+        right = torch.where(right_stop, bin_idx, torch.full_like(bin_idx, n_bins - 1)).flip(1).cummin(dim=1).values.flip(1)
+
+        # Difference array marking the bins to remove
+        boundaries = torch.zeros(n_cols * (n_bins + 1), dtype=torch.int32, device=device)
+
+        for chunk in torch.nonzero(is_peak.any(dim=1)).squeeze(1).split(chunk_size):
+            counts = is_peak[chunk].sum(dim=1)
+            K = int(counts.max())
+            # Peaks of each column in order of decreasing activation
+            bins = torch.where(is_peak[chunk], y[chunk], torch.full_like(y[chunk], -1.0)).topk(K, dim=1).indices
+            valid = torch.arange(K, device=device).expand(len(chunk), -1) < counts.unsqueeze(1)
+            keep = valid.clone()
+            responses = comb[bins]
+            spectrum = amplitude[chunk].unsqueeze(1)
+            total = spectrum.sum(dim=-1).clamp_min(1e-12)
+            undecided = keep.any(dim=1)
+
+            while undecided.any():
+                idx = torch.nonzero(undecided).squeeze(1)
+                factors = torch.where(keep[idx].unsqueeze(-1), responses[idx], torch.ones_like(responses[idx]))
+                ones = torch.ones_like(factors[:, :1])
+                # Product of the factors before and after each peak (leave-one-out without division)
+                before = torch.cat([ones, factors[:, :-1]], dim=1).cumprod(dim=1)
+                after = torch.cat([factors[:, 1:], ones], dim=1).flip(1).cumprod(dim=1).flip(1)
+                residual_without = (before * after * spectrum[idx]).sum(dim=-1) / total[idx]
+                residual_all = ((before[:, -1:] * factors[:, -1:] * spectrum[idx]).sum(dim=-1)) / total[idx]
+                contribution = torch.where(residual_without > 1e-12,
+                                           1 - residual_all / residual_without.clamp_min(1e-12),
+                                           torch.zeros_like(residual_without))
+                smallest, q = torch.where(keep[idx], contribution,
+                                          torch.full_like(contribution, float('inf'))).min(dim=1)
+                remove = smallest <= 0
+                keep[idx[remove], q[remove]] = False
+                undecided[idx[~remove]] = False
+                undecided[idx[remove]] = keep[idx[remove]].any(dim=1)
+
+            row, k = torch.nonzero(valid & ~keep, as_tuple=True)
+            if len(row):
+                col, b = chunk[row], bins[row, k]
+                starts = col * (n_bins + 1) + left[col, b]
+                stops = col * (n_bins + 1) + right[col, b] + 1
+                boundaries.scatter_add_(0, starts, torch.ones_like(starts, dtype=torch.int32))
+                boundaries.scatter_add_(0, stops, -torch.ones_like(stops, dtype=torch.int32))
+
+        mask = boundaries.reshape(n_cols, n_bins + 1)[:, :-1].cumsum(dim=1) > 0
+        cleaned = salience.clone()
+        cleaned[..., :T] = y.masked_fill(mask, 0.0).reshape(B, T, n_bins).permute(0, 2, 1).to(salience.dtype)
+
+    return cleaned
+
+
 def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuation=12, max_delay_frac=0,
-                         hop_length=None, clean_target=False, ground_truth=None):
+                         hop_length=None, clean_target=False, ground_truth=None, residual_target=False,
+                         sample_rate=None):
     """
     Compute BCE between activations for mixtures of the batch and the
     maximum of the activations produced for the individual sources.
@@ -802,6 +919,12 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
       Ground-truth activations of each batch entry; if provided, they replace the model's own
       (detached) activations as the per-source targets, so that the mixture target is the union of
       the pitches actually played by the combined sources (None reproduces the original target exactly)
+    residual_target : bool
+      Whether to remove peaks not needed to explain each source's own audio (see
+      clean_salience_by_residual) before combining the sources into the mixture target
+      (False reproduces the original target exactly)
+    sample_rate : int or None
+      Sampling rate of the audio, required if residual_target is True
 
     Returns
     ----------
@@ -821,6 +944,9 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
     elif clean_target:
         # Attenuate each source's own overtone positions before combining into the mixture target
         salience = clean_salience(salience)
+    elif residual_target:
+        # Remove peaks not needed to explain each source's own audio before combining into the mixture target
+        salience = clean_salience_by_residual(salience, audio, model.hcqt.get_midi_freqs(), sample_rate, hop_length)
 
     # Determine number of frames spanned by the targets
     n_frames = salience.size(-1)

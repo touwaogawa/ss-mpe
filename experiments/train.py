@@ -122,6 +122,11 @@ def config():
     # original self-supervised target exactly. Takes precedence over use_clean_target.
     use_label_mixture = False
 
+    # Whether to remove peaks that are not needed to explain each source's own audio (periodicity
+    # residual, see clean_salience_by_residual) before combining sources into the mixture target
+    # (multipliers.mixture). Uses no labels. Disabled (False) reproduces the original target exactly.
+    use_residual_target = False
+
     # Paths to frozen teacher model checkpoints for self-distillation (multipliers.distill); their
     # sigmoid outputs are averaged to form the distillation target. None (default) disables
     # distillation entirely, including loading the teachers (see research/impl/imp28_b3_eqtilt_a47_distill.md)
@@ -345,7 +350,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, distill_teacher_paths, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -738,7 +743,9 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
         'max_attenuation' : 12,
         'max_delay_frac' : mixture_shift,
         'hop_length' : hop_length,
-        'clean_target' : use_clean_target
+        'clean_target' : use_clean_target,
+        'residual_target' : use_residual_target,
+        'sample_rate' : sample_rate
     }
 
     ##############################
