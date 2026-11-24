@@ -132,6 +132,13 @@ def config():
     # distillation entirely, including loading the teachers (see research/impl/imp28_b3_eqtilt_a47_distill.md)
     distill_teacher_paths = None
 
+    # Whether to additionally feed multi-pitch mixtures of batch entries (built the same way as the
+    # audio side of the mixture-consistency loss, see build_input_mixture) through the existing
+    # five self-supervised objectives (support/harmonic/sparsity/timbre/geometric), using the same
+    # multipliers and no mixture-consistency target. Disabled (False) reproduces the original
+    # training exactly, with no extra forward pass (see research/impl/imp40_b3_eqtilt_a47_mixin.md)
+    use_mixed_input = False
+
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
     # (validation always uses multipliers, so that the checkpoint selection criterion stays the same)
@@ -326,6 +333,76 @@ def select_eq_fn(eq_type, eq_pointiness, bins_per_octave):
     return sample_gaussian_equalization, {'max_A': 0.375, 'max_std_dev': 2 * bins_per_octave, 'fixed_shape': False}
 
 
+def compute_mixed_input_losses(model, audio, eq_fn, eq_kwargs, gm_kwargs, mx_kwargs, n_frames,
+                               detach_targets=False, use_eq_tilt=False, tilt_max_db=0.0):
+    """
+    Build multi-pitch mixtures of batch entries (use_mixed_input) and run the five existing
+    single-source objectives (support/harmonic/sparsity/timbre/geometric) on them, without any
+    per-source salience target (no mixture-consistency loss is computed here). Factored out so it
+    can be unit-tested (scripts/smoke_objectives.py) and reused as-is from the training loop (see
+    research/impl/imp40_b3_eqtilt_a47_mixin.md).
+
+    Parameters
+    ----------
+    model : SS_MPE
+      Model to process mixtures
+    audio : Tensor (B x 1 x N)
+      Batch of input raw audio
+    eq_fn : function
+      Equalization curve sampling function used by the timbre-invariance loss
+    eq_kwargs : dict
+      Keyword arguments for eq_fn
+    gm_kwargs : dict
+      Keyword arguments for compute_geometric_loss (max_shift_v / max_shift_h / max_stretch_factor)
+    mx_kwargs : dict
+      Keyword arguments as set for compute_mixture_loss (only max_sources, max_attenuation,
+      max_delay_frac and hop_length are used here)
+    n_frames : int
+      Number of frames spanned by the model output for this batch (used for max_delay_frac)
+    detach_targets : bool
+      Whether to stop gradients through the targets of the timbre/geometric objectives
+    use_eq_tilt : bool
+      Whether to add a random EQ tilt on top of the equalization curve (see sample_eq_tilt)
+    tilt_max_db : float
+      Maximum EQ tilt slope magnitude (dB/octave), only used when use_eq_tilt is True
+
+    Returns
+    ----------
+    losses : dict
+      {'support', 'harmonic', 'sparsity', 'timbre', 'geometric'} -> Tensor (1)
+    """
+
+    # Combine random entries of the batch into multi-pitch mixtures (no per-source target needed)
+    mixtures = build_input_mixture(audio, max_sources=mx_kwargs['max_sources'],
+                                   max_attenuation=mx_kwargs['max_attenuation'],
+                                   max_delay_frac=mx_kwargs['max_delay_frac'],
+                                   hop_length=mx_kwargs['hop_length'], n_frames=n_frames)
+
+    # Compute full set of spectral features for the mixtures at full precision, as for the
+    # original (single-source) audio
+    with torch.autocast(device_type=mixtures.device.type, enabled=False):
+        features_mix = model.get_all_features(mixtures)
+
+    features_db_mix, features_db_1_mix, features_db_h_mix = \
+        features_mix['db'], features_mix['db_1'], features_mix['db_h']
+
+    # Process mixture features to obtain logits
+    logits_mix = model(features_db_mix)[0]
+    # Convert to (implicit) pitch salience activations
+    estimate_mix = torch.sigmoid(logits_mix)
+
+    losses = {
+        'support': compute_support_loss(logits_mix, features_db_1_mix),
+        'harmonic': compute_harmonic_loss(logits_mix, features_db_h_mix),
+        'sparsity': compute_sparsity_loss(estimate_mix),
+        'timbre': compute_timbre_loss(model, features_db_mix, logits_mix, eq_fn, detach=detach_targets,
+                                      use_eq_tilt=use_eq_tilt, tilt_max_db=tilt_max_db, **eq_kwargs),
+        'geometric': compute_geometric_loss(model, features_db_mix, logits_mix, detach=detach_targets, **gm_kwargs),
+    }
+
+    return losses
+
+
 def write_eq_tilt_apre(stats, path):
     # Record a's computation (before training starts) for research/impl/imp13_b3_eqtilt.md and
     # research/impl/imp16_b3_eqtilt_a47.md; a failure to write this record is non-fatal and
@@ -350,7 +427,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -827,6 +904,21 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                              active['timbre'] * timbre_loss + \
                              active['geometric'] * geometric_loss + \
                              active['supervised'] * supervised_loss
+
+                if use_mixed_input:
+                    # Build multi-pitch mixtures of batch entries and run the five existing
+                    # single-source objectives on them too (no mixture-consistency target)
+                    mixed_input_losses = compute_mixed_input_losses(model, audio, eq_fn, eq_kwargs, gm_kwargs,
+                                                                     mx_kwargs, n_frames, detach_targets=detach_targets,
+                                                                     use_eq_tilt=use_eq_tilt, tilt_max_db=tilt_max_db)
+
+                    for loss_name, loss_val in mixed_input_losses.items():
+                        # Log each mixture-input loss for this batch
+                        writer.add_scalar(f'train/loss/{loss_name}_mix', loss_val.item(), batch_count)
+
+                    # Add the mixture-input losses to the total loss, using the same multipliers as the
+                    # single-source objectives (no separate multiplier for the mixture-input losses)
+                    total_loss += sum(active[loss_name] * loss_val for loss_name, loss_val in mixed_input_losses.items())
 
                 if active['overtone']:
                     # Compute overtone loss for the batch

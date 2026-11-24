@@ -21,7 +21,8 @@ __all__ = [
     'compute_noise_loss',
     'compute_vibrato_loss',
     'clean_salience_by_residual',
-    'compute_mixture_loss'
+    'compute_mixture_loss',
+    'build_input_mixture'
 ]
 
 
@@ -990,3 +991,66 @@ def compute_mixture_loss(model, audio, embeddings, max_sources=3, max_attenuatio
     mixture_loss = mixture_loss.sum(-2).mean(-1).mean(-1)
 
     return mixture_loss
+
+
+def build_input_mixture(audio, max_sources=3, max_attenuation=12, max_delay_frac=0,
+                        hop_length=None, n_frames=None):
+    """
+    Combine random entries of the batch into mixtures of raw audio, using the same sampling
+    scheme (number of sources, per-source attenuation, optional delay) as the audio side of
+    compute_mixture_loss, but without computing any per-source salience targets (used to feed
+    multi-pitch audio directly into the existing single-source objectives, see
+    research/impl/imp40_b3_eqtilt_a47_mixin.md).
+
+    Parameters
+    ----------
+    audio : Tensor (B x 1 x N)
+      Batch of input raw audio
+    max_sources : int
+      Maximum number of entries to combine in each mixture
+    max_attenuation : float
+      Maximum attenuation (dB) applied to each additional source
+    max_delay_frac : float
+      Maximum fraction (of the number of frames) by which each additional source may be
+      randomly delayed before being added to the mixture (0 to disable, i.e. all sources start
+      at the same time)
+    hop_length : int or None
+      Number of audio samples between frames, required if max_delay_frac > 0
+    n_frames : int or None
+      Number of frames spanned by the model output for this batch, required if max_delay_frac > 0
+
+    Returns
+    ----------
+    mixtures : Tensor (B x 1 x N)
+      Batch of mixed audio, same shape as audio
+    """
+
+    # Determine batch size and appropriate device
+    B, device = audio.size(0), audio.device
+
+    # Sample the number of sources to combine
+    n_sources = torch.randint(low=2, high=max(2, min(max_sources, B)) + 1, size=(1,)).item()
+
+    # Start with original batch
+    mixtures = audio.clone()
+
+    for i in range(1, n_sources):
+        # Sample a random attenuation for each additional source
+        gains = 10 ** (-max_attenuation * torch.rand(size=(B, 1, 1), device=device) / 20)
+        # Roll the batch to obtain another entry to add to each mixture
+        source_audio = audio.roll(i, 0)
+
+        if max_delay_frac > 0:
+            # Determine the maximum delay in frames
+            max_delay_frames = int(math.floor(max_delay_frac * n_frames))
+            # Sample an independent random delay (in frames) for each mixture
+            delays_frames = torch.randint(low=0, high=max_delay_frames + 1, size=(B,), device=device)
+            # Convert the frame delays to sample delays
+            delays_samples = delays_frames * hop_length
+            # Delay the additional source's audio, zero-padding the vacated samples
+            source_audio = apply_translation(source_audio, delays_samples, axis=-1, val=0)
+
+        # Add another (possibly delayed) entry of the batch to each mixture
+        mixtures = mixtures + gains * source_audio
+
+    return mixtures
