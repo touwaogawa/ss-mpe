@@ -842,6 +842,9 @@ def clean_salience_by_residual(salience, audio, midi_freqs, sample_rate, hop_len
         boundaries = torch.zeros(n_cols * (n_bins + 1), dtype=torch.int32, device=device)
 
         for chunk in torch.nonzero(is_peak.any(dim=1)).squeeze(1).split(chunk_size):
+            if not len(chunk):
+                # split() yields a single empty chunk when no column has any peak (nothing to remove)
+                continue
             counts = is_peak[chunk].sum(dim=1)
             K = int(counts.max())
             # Peaks of each column in order of decreasing activation
