@@ -7,7 +7,7 @@ from timbre_trap.datasets import ComboDataset
 
 from ss_mpe.datasets.SoloMultiPitch import NSynth
 
-from ss_mpe.framework import SS_MPE, TT_Base
+from ss_mpe.framework import SS_MPE, TT_Base, FloorHarmonicTarget
 from ss_mpe.framework.objectives import *
 from timbre_trap.utils import *
 from evaluate import evaluate
@@ -105,6 +105,11 @@ def config():
     # own salience before combining individual activations into the mixture target
     # (multipliers.mixture). Disabled (False) reproduces the original target exactly.
     use_clean_target = False
+
+    # Target of the harmonic loss (multipliers.harmonic), used in both training and validation:
+    # 'weighted_sum' is the original weighted harmonic sum (features['db_h']); 'floor_harmonic'
+    # is the local-floor-removed harmonic sum over harmonics 1..10 (see FloorHarmonicTarget)
+    harmonic_target = 'weighted_sum'
 
     # Scaling factors used in place of multipliers for the first n_iterations_early iterations, e.g.
     # multipliers.noise=1 multipliers_early.noise=0 n_iterations_early=5000 to start the noise loss late
@@ -313,7 +318,7 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                 multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, use_clean_target, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
-                n_bins, harmonics, n_workers, root_dir):
+                n_bins, harmonics, n_workers, root_dir, harmonic_target):
     # Discard read-only types
     learning_rates = list(learning_rates)
     multipliers = dict(multipliers)
@@ -355,6 +360,18 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
 
     # Determine maximum supported MIDI frequency
     fmax = fmin + n_bins / (bins_per_octave / 12)
+
+    # Optional replacement of the harmonic loss target (None keeps features['db_h'])
+    if harmonic_target == 'floor_harmonic':
+        # Restore the random state afterwards, so that building this module does not change the
+        # model initialization or the order of the data compared to a run without it
+        with torch.random.fork_rng(devices=[]):
+            harmonic_target_fn = FloorHarmonicTarget(sample_rate=sample_rate, hop_length=hop_length, fmin=fmin,
+                                                     bins_per_octave=bins_per_octave, n_bins=n_bins).to(device)
+    elif harmonic_target == 'weighted_sum':
+        harmonic_target_fn = None
+    else:
+        raise ValueError(f'Unknown harmonic_target: {harmonic_target}')
 
     ###########
     ## MODEL ##
@@ -742,7 +759,7 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
             # Extract relevant feature sets
             features_db   = features['db']
             features_db_1 = features['db_1']
-            features_db_h = features['db_h']
+            features_db_h = features['db_h'] if harmonic_target_fn is None else harmonic_target_fn(audio)
 
             with torch.autocast(device_type=f'cuda'):
                 # Process features to obtain logits
@@ -899,7 +916,8 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                                                   eq_kwargs=eq_kwargs,
                                                                   gm_kwargs=gm_kwargs,
                                                                   ns_kwargs=ns_kwargs,
-                                                                  vb_kwargs=vb_kwargs)
+                                                                  vb_kwargs=vb_kwargs,
+                                                                  harmonic_target_fn=harmonic_target_fn)
 
                 # Make sure model is on correct device and switch to training mode
                 model = model.to(device)
@@ -979,7 +997,8 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                  eq_kwargs=eq_kwargs,
                                  gm_kwargs=gm_kwargs,
                                  ns_kwargs=ns_kwargs,
-                                 vb_kwargs=vb_kwargs)
+                                 vb_kwargs=vb_kwargs,
+                                 harmonic_target_fn=harmonic_target_fn)
 
         # Log the evaluation results for this dataset in metrics.json
         ex.log_scalar(f'Evaluation Results ({eval_set.name()})', final_results, best_model_checkpoint)

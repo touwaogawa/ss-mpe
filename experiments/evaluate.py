@@ -11,7 +11,7 @@ import torch
 
 
 def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn=None, eq_kwargs={}, gm_kwargs={},
-             ns_kwargs={}, vb_kwargs={}):
+             ns_kwargs={}, vb_kwargs={}, harmonic_target_fn=None):
     # Initialize a new evaluator for the dataset
     evaluator = MultipitchEvaluator()
 
@@ -48,7 +48,8 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
             # Extract relevant feature sets
             features_db   = features['db']
             features_db_1 = features['db_1']
-            features_db_h = features['db_h']
+            # The harmonic loss target may be replaced (see harmonic_target in train.py)
+            features_db_h = features['db_h'] if harmonic_target_fn is None else harmonic_target_fn(audio)
 
             # Process features to obtain logits
             logits, _, losses = model(features_db)
