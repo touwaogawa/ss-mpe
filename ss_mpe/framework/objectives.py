@@ -18,6 +18,7 @@ __all__ = [
     'compute_supervised_loss',
     'compute_overtone_loss',
     'compute_smoothness_loss',
+    'compute_floor_explain10_loss',
     'compute_noise_loss',
     'compute_vibrato_loss',
     'clean_salience_by_residual',
@@ -526,6 +527,80 @@ def compute_smoothness_loss(activations):
     smoothness_loss = smoothness_loss.sum(-2).mean(-1).mean(-1)
 
     return smoothness_loss
+
+
+# Harmonics and stabilizing constant for compute_floor_explain10_loss, copied as-is from
+# research/losslab/terms/floor_explain10.py (see research/impl/imp45_b3_eqtilt_a47_floorexplain10.md)
+FLOOR_EXPLAIN10_HARMONICS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+FLOOR_EXPLAIN10_EPS = 1e-4
+
+
+def _floor_explain10_shift_up(signal, offset):
+    # Shift a (B x F x T) tensor up along the frequency axis (dim 1) by offset bins, discarding
+    # bins pushed past the top edge (copied from research/losslab/terms/floor_explain10.py:shift_up)
+    shifted = torch.zeros_like(signal)
+    if offset < signal.shape[1]:
+        shifted[:, offset:, :] = signal[:, :signal.shape[1] - offset, :]
+    return shifted
+
+
+def _floor_explain10_local_median(x, half):
+    # Median over a centered window of (2 * half + 1) bins along the frequency axis (dim 1),
+    # replicating the edge value past the boundary (copied from
+    # research/losslab/terms/floor_explain10.py:local_median)
+    padded = torch.cat([x[:, :1].expand(-1, half, -1), x, x[:, -1:].expand(-1, half, -1)], dim=1)
+    return padded.unfold(1, 2 * half + 1, 1).median(dim=-1).values
+
+
+def compute_floor_explain10_loss(activations, h1_features, bins_per_octave,
+                                 harmonics=FLOOR_EXPLAIN10_HARMONICS, eps=FLOOR_EXPLAIN10_EPS):
+    """
+    losslab の独自項 floor_explain10 の写し(research/losslab/terms/floor_explain10.py、
+    research/impl/imp45_b3_eqtilt_a47_floorexplain10.md)。最初の倍音(h1_features)の、周波数方向
+    半オクターブの中央値(床)より上の飛び出し量を振幅 a に変換し、活性(activations)で門をかけた
+    音源を 1〜10倍音(1/h の重みで上にずらして加算)で合成した r との一般化 KL ダイバージェンスを
+    取る。losslab 側の変更の影響を受けないよう、実行時に import せずそのまま写してある。
+
+    Parameters
+    ----------
+    activations : Tensor (B x F x T)
+      Batch of (implicit) pitch salience activations (sigmoid of logits)
+    h1_features : Tensor (B x F x T)
+      First-harmonic rescaled-decibel features
+    bins_per_octave : int
+      Number of frequency bins per octave
+    harmonics : tuple of int
+      Harmonics (multiples of fundamental) summed into the explanation, weighted by 1/h
+    eps : float
+      Small constant stabilizing the generalized KL divergence
+
+    Returns
+    ----------
+    floor_explain10_loss : Tensor (1)
+      Generalized KL divergence between the floor-relative amplitude and its harmonic explanation
+    """
+
+    # Gate for the harmonic explanation (gradients flow through the activations)
+    g = activations.float()
+
+    with torch.no_grad():
+        # Floor-relative amplitude derived from the first-harmonic features only
+        x = h1_features.float().clamp(0, 1)
+        v = (x - _floor_explain10_local_median(x, bins_per_octave // 2)).clamp_min(0)
+        amp = 10 ** (4 * v) - 1
+        a = amp / amp.amax(dim=1, keepdim=True).clamp_min(1e-6)
+
+    src = g * a
+
+    # Sum of the harmonic explanation (fundamentals below, weighted by 1/h) plus the stabilizer
+    r = eps
+    for h in harmonics:
+        r = r + _floor_explain10_shift_up(src, int(round(bins_per_octave * math.log2(h)))) / h
+
+    # Generalized KL divergence between the floor-relative amplitude and its explanation
+    kl = a * torch.log((a + eps) / r) - a + r
+
+    return kl.sum(-2).mean()
 
 
 def extract_features(model, audio):

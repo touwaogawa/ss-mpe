@@ -82,7 +82,8 @@ def config():
         'noise' : 0,
         'vibrato' : 0,
         'mixture' : 0,
-        'distill' : 0
+        'distill' : 0,
+        'floor_explain10' : 0
     }
 
     # Maximum fraction (of the number of frames) by which each additional source combined into a
@@ -973,6 +974,16 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                     writer.add_scalar('train/loss/distill', distill_loss.item(), batch_count)
                     # Add the self-distillation loss to the total loss
                     total_loss += active['distill'] * distill_loss
+
+                if active['floor_explain10']:
+                    # Compute the losslab floor_explain10 loss for the batch (see
+                    # research/impl/imp45_b3_eqtilt_a47_floorexplain10.md); not added to the
+                    # validation loss used for checkpoint selection (see evaluate.py)
+                    floor_explain10_loss = compute_floor_explain10_loss(estimate, features_db_1, bins_per_octave)
+                    # Log the floor_explain10 loss for this batch
+                    writer.add_scalar('train/loss/floor_explain10', floor_explain10_loss.item(), batch_count)
+                    # Add the floor_explain10 loss to the total loss
+                    total_loss += active['floor_explain10'] * floor_explain10_loss
 
                 for key_loss, val_loss in losses.items():
                     # Log the model loss for this batch
