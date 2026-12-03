@@ -11,7 +11,7 @@ import torch
 
 
 def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn=None, eq_kwargs={}, gm_kwargs={},
-             ns_kwargs={}, vb_kwargs={}):
+             ns_kwargs={}, vb_kwargs={}, floor_noisy_or10_in_validation=False):
     # Initialize a new evaluator for the dataset
     evaluator = MultipitchEvaluator()
 
@@ -97,6 +97,17 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
             evaluator.append_results({'loss/geometric' : geometric_loss.item()})
             # Add the geometric loss to the total loss
             total_loss += multipliers['geometric'] * geometric_loss
+
+            # Compute the losslab floor_noisy_or10 loss for the track (see
+            # research/impl/imp48_own_floornoisyor10.md); always recorded, but only added to the
+            # validation loss used for checkpoint selection when floor_noisy_or10_in_validation is True
+            floor_noisy_or10_loss = compute_floor_noisy_or10_loss(transcription, features_db_1, model.hcqt.bins_per_octave)
+            # Store the floor_noisy_or10 loss for the track
+            evaluator.append_results({'loss/floor_noisy_or10' : floor_noisy_or10_loss.item()})
+
+            if floor_noisy_or10_in_validation:
+                # Add the floor_noisy_or10 loss to the validation loss used for checkpoint selection
+                total_loss += multipliers.get('floor_noisy_or10', 0) * floor_noisy_or10_loss
 
             # NOTE: mixture loss requires multiple tracks, so it is not represented in the validation loss
 

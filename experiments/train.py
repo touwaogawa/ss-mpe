@@ -87,6 +87,12 @@ def config():
         'floor_noisy_or10' : 0
     }
 
+    # Whether to add multipliers['floor_noisy_or10'] * floor_noisy_or10_loss to the validation
+    # loss (loss/total on validation_criteria_set) used for checkpoint selection, learning-rate
+    # decay, and early stopping (see research/impl/imp48_own_floornoisyor10.md). Disabled (False)
+    # leaves validation loss/total unchanged, as in imp47.
+    floor_noisy_or10_in_validation = False
+
     # Maximum fraction (of the number of frames) by which each additional source combined into a
     # mixture (multipliers.mixture) may be randomly delayed (0 to disable, i.e. all sources start
     # at the same time, as in the original implementation)
@@ -429,7 +435,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, floor_noisy_or10_in_validation, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -860,6 +866,11 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
             features_db_1 = features['db_1']
             features_db_h = features['db_h']
 
+            # NOTE (imp48_own_floornoisyor10): support/harmonic/sparsity/timbre/geometric are kept
+            # unconditional below even when their multipliers are all 0 (e.g. imp48's own-loss-only
+            # run), rather than gated like the optional losses; this keeps the per-batch log scalars
+            # identical to existing runs and avoids a second behavioral change beyond the
+            # floor_noisy_or10_in_validation flag, at the cost of some wasted compute in that case.
             with torch.autocast(device_type=f'cuda'):
                 # Process features to obtain logits
                 logits, _, losses = model(features_db)
@@ -1064,7 +1075,8 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                                                   eq_kwargs=eq_kwargs,
                                                                   gm_kwargs=gm_kwargs,
                                                                   ns_kwargs=ns_kwargs,
-                                                                  vb_kwargs=vb_kwargs)
+                                                                  vb_kwargs=vb_kwargs,
+                                                                  floor_noisy_or10_in_validation=floor_noisy_or10_in_validation)
 
                 # Make sure model is on correct device and switch to training mode
                 model = model.to(device)
@@ -1144,7 +1156,8 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                  eq_kwargs=eq_kwargs,
                                  gm_kwargs=gm_kwargs,
                                  ns_kwargs=ns_kwargs,
-                                 vb_kwargs=vb_kwargs)
+                                 vb_kwargs=vb_kwargs,
+                                 floor_noisy_or10_in_validation=floor_noisy_or10_in_validation)
 
         # Log the evaluation results for this dataset in metrics.json
         ex.log_scalar(f'Evaluation Results ({eval_set.name()})', final_results, best_model_checkpoint)
