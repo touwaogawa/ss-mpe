@@ -84,7 +84,8 @@ def config():
         'mixture' : 0,
         'distill' : 0,
         'floor_explain10' : 0,
-        'floor_noisy_or10' : 0
+        'floor_noisy_or10' : 0,
+        'hpss_explain10' : 0
     }
 
     # Whether to add multipliers['floor_noisy_or10'] * floor_noisy_or10_loss to the validation
@@ -1006,6 +1007,16 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                     writer.add_scalar('train/loss/floor_noisy_or10', floor_noisy_or10_loss.item(), batch_count)
                     # Add the floor_noisy_or10 loss to the total loss
                     total_loss += active['floor_noisy_or10'] * floor_noisy_or10_loss
+
+                if active['hpss_explain10']:
+                    # Compute the losslab hpss_explain10 loss for the batch (see
+                    # research/impl/imp49_b3_eqtilt_a47_hpssexplain10.md); not added to the
+                    # validation loss used for checkpoint selection (see evaluate.py)
+                    hpss_explain10_loss = compute_hpss_explain10_loss(estimate, features_db_1, bins_per_octave)
+                    # Log the hpss_explain10 loss for this batch
+                    writer.add_scalar('train/loss/hpss_explain10', hpss_explain10_loss.item(), batch_count)
+                    # Add the hpss_explain10 loss to the total loss
+                    total_loss += active['hpss_explain10'] * hpss_explain10_loss
 
                 for key_loss, val_loss in losses.items():
                     # Log the model loss for this batch
