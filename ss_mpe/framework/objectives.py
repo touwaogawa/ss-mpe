@@ -22,6 +22,7 @@ __all__ = [
     'compute_floor_noisy_or10_loss',
     'compute_hpss_explain10_loss',
     'compute_mix_noisy_or10_loss',
+    'compute_hpss_noisy_or10_loss',
     'compute_noise_loss',
     'compute_vibrato_loss',
     'clean_salience_by_residual',
@@ -888,6 +889,111 @@ def compute_mix_noisy_or10_loss(model, audio, bins_per_octave, harmonics=MIX_NOI
     r = (1 - miss).clamp(eps, 1 - eps)
 
     # Binary cross-entropy between the floor-relative presence target and the noisy-OR explanation
+    bce = -(v * torch.log(r) + (1 - v) * torch.log(1 - r))
+
+    return bce.sum(-2).mean()
+
+
+# Harmonics and stabilizing constant for compute_hpss_noisy_or10_loss, copied as-is from
+# research/losslab/terms/hpss_noisy_or10.py (see research/impl/imp51_own_hpssnoisyor10.md)
+HPSS_NOISY_OR10_HARMONICS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+HPSS_NOISY_OR10_EPS = 1e-6
+HPSS_NOISY_OR10_HALF_T = 8  # harmonic estimate: time-direction median half-width (17 frames)
+HPSS_NOISY_OR10_HALF_F = 8  # percussive estimate: frequency-direction median half-width (17 bins)
+
+
+def _hpss_noisy_or10_shift_up(signal, offset):
+    # Shift a (B x F x T) tensor up along the frequency axis (dim 1) by offset bins, discarding
+    # bins pushed past the top edge (copied from research/losslab/terms/hpss_noisy_or10.py, inline
+    # in loss())
+    shifted = torch.zeros_like(signal)
+    if offset < signal.shape[1]:
+        shifted[:, offset:, :] = signal[:, :signal.shape[1] - offset, :]
+    return shifted
+
+
+def _hpss_noisy_or10_median_along(x, dim, half):
+    # Median over a centered window of (2 * half + 1) along the given axis, replicating the edge
+    # value past the boundary, shrinking half to (n - 1) if the axis is too short (copied from
+    # research/losslab/terms/hpss_noisy_or10.py:median_along)
+    n = x.shape[dim]
+    half = min(half, max(n - 1, 0))
+    if half == 0:
+        return x
+    expand_shape = [half if i == dim else -1 for i in range(x.dim())]
+    first = x.narrow(dim, 0, 1).expand(*expand_shape)
+    last = x.narrow(dim, n - 1, 1).expand(*expand_shape)
+    padded = torch.cat([first, x, last], dim=dim)
+    return padded.unfold(dim, 2 * half + 1, 1).median(dim=-1).values
+
+
+def compute_hpss_noisy_or10_loss(activations, h1_features, bins_per_octave,
+                                  harmonics=HPSS_NOISY_OR10_HARMONICS, eps=HPSS_NOISY_OR10_EPS,
+                                  half_t=HPSS_NOISY_OR10_HALF_T, half_f=HPSS_NOISY_OR10_HALF_F):
+    """
+    losslab の独自項 hpss_noisy_or10 の写し(research/losslab/terms/hpss_noisy_or10.py、
+    research/impl/imp51_own_hpssnoisyor10.md)。floor_noisy_or10 と同じ「床より上の飛び出し量を
+    1〜10倍音の noisy-OR 合成で二値交差エントロピーにより説明する」考え方に、hpss_explain10 と同じ
+    中央値フィルタによる調波・打撃分離(HPSS、Fitzgerald 2010)の柔らかいマスクを掛け合わせ、目標の
+    対象を調波の側だけに絞る。最初の倍音(h1_features)について、時間方向の長い中央値窓(半幅 half_t)
+    を調波成分、周波数方向の中央値窓(半幅 half_f)を打撃成分の推定とし、それぞれの二乗の比をマスク m
+    として床より上の振幅に掛けたものをフレームごとの最大値で正規化し、有無の目標 v とする。losslab
+    側の変更の影響を受けないよう、実行時に import せずそのまま写してある。
+
+    Parameters
+    ----------
+    activations : Tensor (B x F x T)
+      Batch of (implicit) pitch salience activations (sigmoid of logits)
+    h1_features : Tensor (B x F x T)
+      First-harmonic rescaled-decibel features
+    bins_per_octave : int
+      Number of frequency bins per octave
+    harmonics : tuple of int
+      Harmonics (multiples of fundamental) combined via noisy-OR, weighted by 1/h
+    eps : float
+      Small constant stabilizing the noisy-OR probability and the BCE
+    half_t : int
+      Half-width (in frames) of the time-direction median filter used for the harmonic estimate
+    half_f : int
+      Half-width (in bins) of the frequency-direction median filter used for the percussive estimate
+
+    Returns
+    ----------
+    hpss_noisy_or10_loss : Tensor (1)
+      Binary cross-entropy between the HPSS-masked floor-relative presence target and the
+      noisy-OR explanation
+    """
+
+    s = activations.float()
+
+    with torch.no_grad():
+        # Floor-relative presence target derived from the first-harmonic features only, masked by
+        # the HPSS harmonic/percussive ratio
+        x = h1_features.float().clamp(0, 1)
+        lin = 10 ** (4 * x) - 1
+        # Time-direction median (long window) estimates the harmonic (steady-pitch) component
+        harm = _hpss_noisy_or10_median_along(lin, 2, half_t)
+        # Frequency-direction median estimates the percussive (broadband) component
+        perc = _hpss_noisy_or10_median_along(lin, 1, half_f)
+        m = harm ** 2 / (harm ** 2 + perc ** 2).clamp_min(1e-12)
+        v = (x - _hpss_noisy_or10_median_along(x, 1, bins_per_octave // 2)).clamp_min(0) * m
+        v = v / v.amax(dim=1, keepdim=True).clamp_min(1e-6)
+
+    n_bins = s.shape[1]
+
+    # Probability that none of the harmonics explain the bin (noisy-OR of 1 - s/h), computed only
+    # over harmonics whose shift stays within the frequency axis
+    miss = torch.ones_like(s)
+    for h in harmonics:
+        offset = int(round(bins_per_octave * math.log2(h)))
+        if offset >= n_bins:
+            continue
+        miss = miss * (1 - _hpss_noisy_or10_shift_up(s, offset) / h)
+
+    r = (1 - miss).clamp(eps, 1 - eps)
+
+    # Binary cross-entropy between the HPSS-masked floor-relative presence target and the
+    # noisy-OR explanation
     bce = -(v * torch.log(r) + (1 - v) * torch.log(1 - r))
 
     return bce.sum(-2).mean()
