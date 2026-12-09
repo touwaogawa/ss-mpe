@@ -85,6 +85,7 @@ def config():
         'distill' : 0,
         'floor_explain10' : 0,
         'floor_noisy_or10' : 0,
+        'floor_noisy_or10_focal' : 0,
         'hpss_explain10' : 0,
         'mix_noisy_or10' : 0,
         'hpss_noisy_or10' : 0
@@ -95,6 +96,13 @@ def config():
     # decay, and early stopping (see research/impl/imp48_own_floornoisyor10.md). Disabled (False)
     # leaves validation loss/total unchanged, as in imp47.
     floor_noisy_or10_in_validation = False
+
+    # Whether to add multipliers['floor_noisy_or10_focal'] * floor_noisy_or10_focal_loss to the
+    # validation loss (loss/total on validation_criteria_set) used for checkpoint selection,
+    # learning-rate decay, and early stopping (see
+    # research/impl/imp50_own_floornoisyor10focal.md). Disabled (False) leaves validation
+    # loss/total unchanged, as with floor_noisy_or10_in_validation=False.
+    floor_noisy_or10_focal_in_validation = False
 
     # Whether to add multipliers['mix_noisy_or10'] * mix_noisy_or10_loss to the validation loss
     # (loss/total on validation_criteria_set) used for checkpoint selection, learning-rate decay,
@@ -452,7 +460,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, floor_noisy_or10_in_validation, mix_noisy_or10_in_validation, hpss_noisy_or10_in_validation, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, floor_noisy_or10_in_validation, floor_noisy_or10_focal_in_validation, mix_noisy_or10_in_validation, hpss_noisy_or10_in_validation, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -1024,6 +1032,16 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                     # Add the floor_noisy_or10 loss to the total loss
                     total_loss += active['floor_noisy_or10'] * floor_noisy_or10_loss
 
+                if active['floor_noisy_or10_focal']:
+                    # Compute the losslab floor_noisy_or10_focal loss for the batch (see
+                    # research/impl/imp50_own_floornoisyor10focal.md); not added to the
+                    # validation loss used for checkpoint selection (see evaluate.py)
+                    floor_noisy_or10_focal_loss = compute_floor_noisy_or10_focal_loss(estimate, features_db_1, bins_per_octave)
+                    # Log the floor_noisy_or10_focal loss for this batch
+                    writer.add_scalar('train/loss/floor_noisy_or10_focal', floor_noisy_or10_focal_loss.item(), batch_count)
+                    # Add the floor_noisy_or10_focal loss to the total loss
+                    total_loss += active['floor_noisy_or10_focal'] * floor_noisy_or10_focal_loss
+
                 if active['hpss_explain10']:
                     # Compute the losslab hpss_explain10 loss for the batch (see
                     # research/impl/imp49_b3_eqtilt_a47_hpssexplain10.md); not added to the
@@ -1124,6 +1142,7 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                                                   ns_kwargs=ns_kwargs,
                                                                   vb_kwargs=vb_kwargs,
                                                                   floor_noisy_or10_in_validation=floor_noisy_or10_in_validation,
+                                                                  floor_noisy_or10_focal_in_validation=floor_noisy_or10_focal_in_validation,
                                                                   mix_noisy_or10_in_validation=mix_noisy_or10_in_validation,
                                                                   hpss_noisy_or10_in_validation=hpss_noisy_or10_in_validation)
 
@@ -1207,6 +1226,7 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                  ns_kwargs=ns_kwargs,
                                  vb_kwargs=vb_kwargs,
                                  floor_noisy_or10_in_validation=floor_noisy_or10_in_validation,
+                                 floor_noisy_or10_focal_in_validation=floor_noisy_or10_focal_in_validation,
                                  mix_noisy_or10_in_validation=mix_noisy_or10_in_validation,
                                  hpss_noisy_or10_in_validation=hpss_noisy_or10_in_validation)
 

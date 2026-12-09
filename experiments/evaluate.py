@@ -15,8 +15,8 @@ MIX_NOISY_OR10_VAL_SEED = 52
 
 
 def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn=None, eq_kwargs={}, gm_kwargs={},
-             ns_kwargs={}, vb_kwargs={}, floor_noisy_or10_in_validation=False, mix_noisy_or10_in_validation=False,
-             hpss_noisy_or10_in_validation=False):
+             ns_kwargs={}, vb_kwargs={}, floor_noisy_or10_in_validation=False, floor_noisy_or10_focal_in_validation=False,
+             mix_noisy_or10_in_validation=False, hpss_noisy_or10_in_validation=False):
     # Initialize a new evaluator for the dataset
     evaluator = MultipitchEvaluator()
 
@@ -119,6 +119,18 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
             if floor_noisy_or10_in_validation:
                 # Add the floor_noisy_or10 loss to the validation loss used for checkpoint selection
                 total_loss += multipliers.get('floor_noisy_or10', 0) * floor_noisy_or10_loss
+
+            # Compute the losslab floor_noisy_or10_focal loss for the track (see
+            # research/impl/imp50_own_floornoisyor10focal.md); always recorded, but only added to
+            # the validation loss used for checkpoint selection when
+            # floor_noisy_or10_focal_in_validation is True
+            floor_noisy_or10_focal_loss = compute_floor_noisy_or10_focal_loss(transcription, features_db_1, model.hcqt.bins_per_octave)
+            # Store the floor_noisy_or10_focal loss for the track
+            evaluator.append_results({'loss/floor_noisy_or10_focal' : floor_noisy_or10_focal_loss.item()})
+
+            if floor_noisy_or10_focal_in_validation:
+                # Add the floor_noisy_or10_focal loss to the validation loss used for checkpoint selection
+                total_loss += multipliers.get('floor_noisy_or10_focal', 0) * floor_noisy_or10_focal_loss
 
             # Compute the losslab hpss_noisy_or10 loss for the track (see
             # research/impl/imp51_own_hpssnoisyor10.md); always recorded, but only added to the
