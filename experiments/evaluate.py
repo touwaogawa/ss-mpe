@@ -13,10 +13,14 @@ import torch
 # research/impl/imp52_own_mixnoisyor10.md), so the same mixtures are reused across checkpoints
 MIX_NOISY_OR10_VAL_SEED = 52
 
+# Fixed seed for the mix3_noisy_or10_in_validation mixture gain/third-source generator (see
+# research/impl/imp53_own_mix3noisyor10.md), so the same mixtures are reused across checkpoints
+MIX3_NOISY_OR10_VAL_SEED = 53
+
 
 def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn=None, eq_kwargs={}, gm_kwargs={},
              ns_kwargs={}, vb_kwargs={}, floor_noisy_or10_in_validation=False, floor_noisy_or10_focal_in_validation=False,
-             mix_noisy_or10_in_validation=False, hpss_noisy_or10_in_validation=False):
+             mix_noisy_or10_in_validation=False, mix3_noisy_or10_in_validation=False, hpss_noisy_or10_in_validation=False):
     # Initialize a new evaluator for the dataset
     evaluator = MultipitchEvaluator()
 
@@ -29,6 +33,12 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
     # same pairing/gain is reused across checkpoints
     prev_audio = None
     mix_noisy_or10_gen = torch.Generator().manual_seed(MIX_NOISY_OR10_VAL_SEED)
+
+    # Fixed-seed generator for mix3_noisy_or10 (reuses the same prev_audio pairing as
+    # mix_noisy_or10 above; the batch of 2 is below the minimum of 3 entries needed for a third
+    # source, so this always evaluates the two-source case), so the same mixtures are reused across
+    # checkpoints
+    mix3_noisy_or10_gen = torch.Generator().manual_seed(MIX3_NOISY_OR10_VAL_SEED)
 
     with torch.no_grad():
         # Loop through tracks
@@ -161,6 +171,22 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
                 if mix_noisy_or10_in_validation:
                     # Add the mix_noisy_or10 loss to the validation loss used for checkpoint selection
                     total_loss += multipliers.get('mix_noisy_or10', 0) * mix_noisy_or10_loss
+
+                # Compute the losslab mix3_noisy_or10 loss for the track, paired with the previous
+                # track's (same-shape) audio to form a two-source mixture (see
+                # research/impl/imp53_own_mix3noisyor10.md); always recorded when a same-shape pair
+                # is available, but only added to the validation loss used for checkpoint selection
+                # when mix3_noisy_or10_in_validation is True. The batch of 2 never reaches the
+                # minimum of 3 entries needed for a third source, so this always evaluates the
+                # two-source case.
+                mix3_noisy_or10_loss = compute_mix3_noisy_or10_loss(model, torch.cat([prev_audio, audio], dim=0),
+                                                                    model.hcqt.bins_per_octave, generator=mix3_noisy_or10_gen)
+                # Store the mix3_noisy_or10 loss for the track
+                evaluator.append_results({'loss/mix3_noisy_or10' : mix3_noisy_or10_loss.item()})
+
+                if mix3_noisy_or10_in_validation:
+                    # Add the mix3_noisy_or10 loss to the validation loss used for checkpoint selection
+                    total_loss += multipliers.get('mix3_noisy_or10', 0) * mix3_noisy_or10_loss
 
             # Remember this track's audio to pair with the next track's audio
             prev_audio = audio

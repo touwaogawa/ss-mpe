@@ -23,6 +23,7 @@ __all__ = [
     'compute_floor_noisy_or10_focal_loss',
     'compute_hpss_explain10_loss',
     'compute_mix_noisy_or10_loss',
+    'compute_mix3_noisy_or10_loss',
     'compute_hpss_noisy_or10_loss',
     'compute_noise_loss',
     'compute_vibrato_loss',
@@ -977,6 +978,131 @@ def compute_mix_noisy_or10_loss(model, audio, bins_per_octave, harmonics=MIX_NOI
         if offset >= n_bins:
             continue
         miss = miss * (1 - _mix_noisy_or10_shift_up(s, offset) / h)
+
+    r = (1 - miss).clamp(eps, 1 - eps)
+
+    # Binary cross-entropy between the floor-relative presence target and the noisy-OR explanation
+    bce = -(v * torch.log(r) + (1 - v) * torch.log(1 - r))
+
+    return bce.sum(-2).mean()
+
+
+# Harmonics, second/third-source gain bounds, third-source probability and stabilizing constant
+# for compute_mix3_noisy_or10_loss, copied as-is from research/losslab/terms/mix3_noisy_or10.py
+# (see research/impl/imp53_own_mix3noisyor10.md)
+MIX3_NOISY_OR10_HARMONICS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+MIX3_NOISY_OR10_MIN_GAIN = 0.25  # second/third source's amplitude ratio lower bound (-12 dB)
+MIX3_NOISY_OR10_P_THIRD = 0.5  # probability of adding a third source (if the batch allows it)
+MIX3_NOISY_OR10_EPS = 1e-6
+
+
+def _mix3_noisy_or10_shift_up(signal, offset):
+    # Shift a (B x F x T) tensor up along the frequency axis (dim 1) by offset bins, discarding
+    # bins pushed past the top edge (copied from research/losslab/terms/mix3_noisy_or10.py, inline
+    # in loss())
+    shifted = torch.zeros_like(signal)
+    if offset < signal.shape[1]:
+        shifted[:, offset:, :] = signal[:, :signal.shape[1] - offset, :]
+    return shifted
+
+
+def _mix3_noisy_or10_local_median(x, half):
+    # Median over a centered window of (2 * half + 1) bins along the frequency axis (dim 1),
+    # replicating the edge value past the boundary (copied from
+    # research/losslab/terms/mix3_noisy_or10.py:local_median)
+    padded = torch.cat([x[:, :1].expand(-1, half, -1), x, x[:, -1:].expand(-1, half, -1)], dim=1)
+    return padded.unfold(1, 2 * half + 1, 1).median(dim=-1).values
+
+
+def compute_mix3_noisy_or10_loss(model, audio, bins_per_octave, harmonics=MIX3_NOISY_OR10_HARMONICS,
+                                  min_gain=MIX3_NOISY_OR10_MIN_GAIN, p_third=MIX3_NOISY_OR10_P_THIRD,
+                                  eps=MIX3_NOISY_OR10_EPS, generator=None):
+    """
+    losslab の独自項 mix3_noisy_or10 の写し(research/losslab/terms/mix3_noisy_or10.py、
+    research/impl/imp53_own_mix3noisyor10.md)。compute_mix_noisy_or10_loss の多重音を、バッチ内の
+    2〜3 個の音の和に広げたもの(3つ目は確率 p_third で、バッチが3未満のときは常に加えない)。それ
+    以外(床より上の目標・1〜10倍音の noisy-OR による説明・BCE)は compute_mix_noisy_or10_loss と同じ。
+    元の(混ぜる前の)音の出力は目標に使わない。losslab 側の変更の影響を受けないよう、実行時に import
+    せずそのまま写してある。
+
+    Parameters
+    ----------
+    model : SS_MPE
+      Model used to extract features for, and process, the mixture
+    audio : Tensor (B x 1 x N)
+      Batch of input raw audio to be mixed in groups of 2 or 3 (rolled by one and two positions
+      along the batch axis)
+    bins_per_octave : int
+      Number of frequency bins per octave
+    harmonics : tuple of int
+      Harmonics (multiples of fundamental) combined via noisy-OR, weighted by 1/h
+    min_gain : float
+      Minimum amplitude ratio (relative to the primary source) of each added source; the ratio is
+      sampled uniformly up to 1, independently for the second and third source
+    p_third : float
+      Probability of adding a third source to the mixture (only possible if the batch has at
+      least 3 entries; otherwise no third source is added)
+    eps : float
+      Small constant stabilizing the noisy-OR probability and the BCE
+    generator : torch.Generator or None
+      Optional CPU random number generator for the mixture gains and the third-source coin flip
+      (used to obtain a fixed-seed, checkpoint-independent mixture during validation; None samples
+      with the ambient RNG on audio's device, as during training)
+
+    Returns
+    ----------
+    mix3_noisy_or10_loss : Tensor (1)
+      Binary cross-entropy between the floor-relative presence target of the mixture and the
+      noisy-OR explanation of the mixture's activations, or a zero-valued tensor if the batch has
+      fewer than 2 entries to mix
+    """
+
+    b = audio.shape[0]
+
+    if b < 2:
+        return torch.zeros((), device=audio.device, dtype=torch.float32)
+
+    with torch.no_grad():
+        a = audio.float()
+
+        if generator is not None:
+            # Draw the gains and third-source coin flip on CPU with the fixed-seed generator, then
+            # move them to audio's device
+            g2 = (min_gain + (1 - min_gain) * torch.rand(b, 1, 1, generator=generator)).to(a.device)
+            g3 = (min_gain + (1 - min_gain) * torch.rand(b, 1, 1, generator=generator)).to(a.device)
+            on3 = ((torch.rand(b, 1, 1, generator=generator) < p_third).float() if b >= 3
+                   else torch.zeros(b, 1, 1)).to(a.device)
+        else:
+            g2 = min_gain + (1 - min_gain) * torch.rand(b, 1, 1, device=a.device)
+            g3 = min_gain + (1 - min_gain) * torch.rand(b, 1, 1, device=a.device)
+            on3 = (torch.rand(b, 1, 1, device=a.device) < p_third).float() if b >= 3 \
+                else torch.zeros(b, 1, 1, device=a.device)
+
+        # Combine each entry with one (always) and a second (with probability p_third, if the
+        # batch allows it) other entry of the batch, then rescale the mixture to match the
+        # original entry's peak amplitude
+        mix = a + g2 * torch.roll(a, 1, dims=0) + on3 * g3 * torch.roll(a, 2, dims=0)
+        mix = mix / mix.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) * a.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+
+        # Floor-relative presence target derived from the mixture's first-harmonic features only
+        mix_features = model.get_all_features(mix)
+        x = mix_features['db_1'].float().clamp(0, 1)
+        v = (x - _mix3_noisy_or10_local_median(x, bins_per_octave // 2)).clamp_min(0)
+        v = v / v.amax(dim=1, keepdim=True).clamp_min(1e-6)
+
+    # Activations produced for the mixture (gradients flow through the model via the mixture's db features)
+    s = torch.sigmoid(model(mix_features['db'])[0]).float()
+
+    n_bins = s.shape[1]
+
+    # Probability that none of the harmonics explain the bin (noisy-OR of 1 - s/h), computed only
+    # over harmonics whose shift stays within the frequency axis
+    miss = torch.ones_like(s)
+    for h in harmonics:
+        offset = int(round(bins_per_octave * math.log2(h)))
+        if offset >= n_bins:
+            continue
+        miss = miss * (1 - _mix3_noisy_or10_shift_up(s, offset) / h)
 
     r = (1 - miss).clamp(eps, 1 - eps)
 
