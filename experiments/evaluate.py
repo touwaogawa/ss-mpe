@@ -17,10 +17,15 @@ MIX_NOISY_OR10_VAL_SEED = 52
 # research/impl/imp53_own_mix3noisyor10.md), so the same mixtures are reused across checkpoints
 MIX3_NOISY_OR10_VAL_SEED = 53
 
+# Fixed seed for the mix_noisy_or_skip2_in_validation mixture gain generator (see
+# research/impl/imp54_own_mixnoisyorskip2.md), so the same mixtures are reused across checkpoints
+MIX_NOISY_OR_SKIP2_VAL_SEED = 54
+
 
 def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn=None, eq_kwargs={}, gm_kwargs={},
              ns_kwargs={}, vb_kwargs={}, floor_noisy_or10_in_validation=False, floor_noisy_or10_focal_in_validation=False,
-             mix_noisy_or10_in_validation=False, mix3_noisy_or10_in_validation=False, hpss_noisy_or10_in_validation=False):
+             mix_noisy_or10_in_validation=False, mix3_noisy_or10_in_validation=False, mix_noisy_or_skip2_in_validation=False,
+             hpss_noisy_or10_in_validation=False):
     # Initialize a new evaluator for the dataset
     evaluator = MultipitchEvaluator()
 
@@ -39,6 +44,10 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
     # source, so this always evaluates the two-source case), so the same mixtures are reused across
     # checkpoints
     mix3_noisy_or10_gen = torch.Generator().manual_seed(MIX3_NOISY_OR10_VAL_SEED)
+
+    # Fixed-seed generator for mix_noisy_or_skip2 (reuses the same prev_audio pairing as
+    # mix_noisy_or10 above), so the same mixtures are reused across checkpoints
+    mix_noisy_or_skip2_gen = torch.Generator().manual_seed(MIX_NOISY_OR_SKIP2_VAL_SEED)
 
     with torch.no_grad():
         # Loop through tracks
@@ -187,6 +196,20 @@ def evaluate(model, eval_set, multipliers, writer=None, i=0, device='cpu', eq_fn
                 if mix3_noisy_or10_in_validation:
                     # Add the mix3_noisy_or10 loss to the validation loss used for checkpoint selection
                     total_loss += multipliers.get('mix3_noisy_or10', 0) * mix3_noisy_or10_loss
+
+                # Compute the losslab mix_noisy_or_skip2 loss for the track, paired with the
+                # previous track's (same-shape) audio to form a two-source mixture (see
+                # research/impl/imp54_own_mixnoisyorskip2.md); always recorded when a same-shape
+                # pair is available, but only added to the validation loss used for checkpoint
+                # selection when mix_noisy_or_skip2_in_validation is True.
+                mix_noisy_or_skip2_loss = compute_mix_noisy_or_skip2_loss(model, torch.cat([prev_audio, audio], dim=0),
+                                                                          model.hcqt.bins_per_octave, generator=mix_noisy_or_skip2_gen)
+                # Store the mix_noisy_or_skip2 loss for the track
+                evaluator.append_results({'loss/mix_noisy_or_skip2' : mix_noisy_or_skip2_loss.item()})
+
+                if mix_noisy_or_skip2_in_validation:
+                    # Add the mix_noisy_or_skip2 loss to the validation loss used for checkpoint selection
+                    total_loss += multipliers.get('mix_noisy_or_skip2', 0) * mix_noisy_or_skip2_loss
 
             # Remember this track's audio to pair with the next track's audio
             prev_audio = audio
