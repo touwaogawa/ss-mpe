@@ -25,6 +25,7 @@ __all__ = [
     'compute_mix_noisy_or10_loss',
     'compute_mix3_noisy_or10_loss',
     'compute_mix_noisy_or_skip2_loss',
+    'compute_mix_octave_noisy_or10_loss',
     'compute_hpss_noisy_or10_loss',
     'compute_noise_loss',
     'compute_vibrato_loss',
@@ -1214,6 +1215,135 @@ def compute_mix_noisy_or_skip2_loss(model, audio, bins_per_octave, harmonics=MIX
         if offset >= n_bins:
             continue
         miss = miss * (1 - _mix_noisy_or_skip2_shift_up(s, offset) / h)
+
+    r = (1 - miss).clamp(eps, 1 - eps)
+
+    # Binary cross-entropy between the floor-relative presence target and the noisy-OR explanation
+    bce = -(v * torch.log(r) + (1 - v) * torch.log(1 - r))
+
+    return bce.sum(-2).mean()
+
+
+# Harmonics, minimum partner gain, octave-partner probability and stabilizing constant for
+# compute_mix_octave_noisy_or10_loss, copied as-is from
+# research/losslab/terms/mix_octave_noisy_or10.py (see research/impl/imp55_own_mixoctavenoisyor10.md)
+MIX_OCTAVE_NOISY_OR10_HARMONICS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+MIX_OCTAVE_NOISY_OR10_MIN_GAIN = 0.25  # partner's amplitude ratio lower bound (-12 dB)
+MIX_OCTAVE_NOISY_OR10_P_OCTAVE = 0.5  # probability that the partner is the track itself one octave up
+MIX_OCTAVE_NOISY_OR10_EPS = 1e-6
+
+
+def _mix_octave_noisy_or10_shift_up(signal, offset):
+    # Shift a (B x F x T) tensor up along the frequency axis (dim 1) by offset bins, discarding
+    # bins pushed past the top edge (copied from research/losslab/terms/mix_octave_noisy_or10.py,
+    # inline in loss())
+    shifted = torch.zeros_like(signal)
+    if offset < signal.shape[1]:
+        shifted[:, offset:, :] = signal[:, :signal.shape[1] - offset, :]
+    return shifted
+
+
+def _mix_octave_noisy_or10_local_median(x, half):
+    # Median over a centered window of (2 * half + 1) bins along the frequency axis (dim 1),
+    # replicating the edge value past the boundary (copied from
+    # research/losslab/terms/mix_octave_noisy_or10.py:local_median)
+    padded = torch.cat([x[:, :1].expand(-1, half, -1), x, x[:, -1:].expand(-1, half, -1)], dim=1)
+    return padded.unfold(1, 2 * half + 1, 1).median(dim=-1).values
+
+
+def _mix_octave_noisy_or10_octave_up(a):
+    # The audio one octave up (2x speed): average adjacent sample pairs (low-pass), decimate by 2,
+    # then repeat twice to restore the length (copied from
+    # research/losslab/terms/mix_octave_noisy_or10.py:octave_up)
+    n = a.shape[-1]
+    m = n // 2 * 2
+    up = 0.5 * (a[..., 0:m:2] + a[..., 1:m:2])
+    return torch.cat([up, up, up[..., :1]], dim=-1)[..., :n]
+
+
+def compute_mix_octave_noisy_or10_loss(model, audio, bins_per_octave, harmonics=MIX_OCTAVE_NOISY_OR10_HARMONICS,
+                                       min_gain=MIX_OCTAVE_NOISY_OR10_MIN_GAIN, p_octave=MIX_OCTAVE_NOISY_OR10_P_OCTAVE,
+                                       eps=MIX_OCTAVE_NOISY_OR10_EPS, generator=None):
+    """
+    losslab の独自項 mix_octave_noisy_or10 の写し(research/losslab/terms/mix_octave_noisy_or10.py、
+    research/impl/imp55_own_mixoctavenoisyor10.md)。compute_mix_noisy_or10_loss の多重音の相手を、
+    確率 p_octave で「同じ音を1オクターブ上(2倍速)にしたもの」に置き換えたもの(それ以外は
+    バッチ内で roll した別の音。バッチが1のときは常にオクターブ上)。それ以外(床より上の目標・
+    1〜10倍音の noisy-OR による説明・BCE)は compute_mix_noisy_or10_loss と同じ。元の(混ぜる前の)
+    音の出力は目標に使わない。losslab 側の変更の影響を受けないよう、実行時に import せずそのまま
+    写してある。
+
+    Parameters
+    ----------
+    model : SS_MPE
+      Model used to extract features for, and process, the mixture
+    audio : Tensor (B x 1 x N)
+      Batch of input raw audio to be mixed with either another entry (rolled by one position along
+      the batch axis) or itself one octave up
+    bins_per_octave : int
+      Number of frequency bins per octave
+    harmonics : tuple of int
+      Harmonics (multiples of fundamental) combined via noisy-OR, weighted by 1/h
+    min_gain : float
+      Minimum amplitude ratio (relative to the primary source) of the partner added to each
+      mixture; the ratio is sampled uniformly up to 1
+    p_octave : float
+      Probability of using the entry itself one octave up as the partner (always, if the batch has
+      fewer than 2 entries)
+    eps : float
+      Small constant stabilizing the noisy-OR probability and the BCE
+    generator : torch.Generator or None
+      Optional CPU random number generator for the mixture gain and the octave coin flip (used to
+      obtain a fixed-seed, checkpoint-independent mixture during validation; None samples with the
+      ambient RNG on audio's device, as during training)
+
+    Returns
+    ----------
+    mix_octave_noisy_or10_loss : Tensor (1)
+      Binary cross-entropy between the floor-relative presence target of the mixture and the
+      noisy-OR explanation of the mixture's activations
+    """
+
+    with torch.no_grad():
+        a = audio.float()
+        b = a.shape[0]
+
+        if generator is not None:
+            # Draw the gain and octave coin flip on CPU with the fixed-seed generator, then move
+            # them to audio's device
+            g = (min_gain + (1 - min_gain) * torch.rand(b, 1, 1, generator=generator)).to(a.device)
+            on = ((torch.rand(b, 1, 1, generator=generator) < p_octave).float() if b >= 2
+                  else torch.ones(b, 1, 1)).to(a.device)
+        else:
+            g = min_gain + (1 - min_gain) * torch.rand(b, 1, 1, device=a.device)
+            on = (torch.rand(b, 1, 1, device=a.device) < p_octave).float() if b >= 2 \
+                else torch.ones(b, 1, 1, device=a.device)
+
+        # Combine each entry with a partner (itself one octave up, or another rolled entry of the
+        # batch), then rescale the mixture to match the original entry's peak amplitude
+        partner = on * _mix_octave_noisy_or10_octave_up(a) + (1 - on) * torch.roll(a, 1, dims=0)
+        mix = a + g * partner
+        mix = mix / mix.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6) * a.abs().amax(dim=-1, keepdim=True).clamp_min(1e-6)
+
+        # Floor-relative presence target derived from the mixture's first-harmonic features only
+        mix_features = model.get_all_features(mix)
+        x = mix_features['db_1'].float().clamp(0, 1)
+        v = (x - _mix_octave_noisy_or10_local_median(x, bins_per_octave // 2)).clamp_min(0)
+        v = v / v.amax(dim=1, keepdim=True).clamp_min(1e-6)
+
+    # Activations produced for the mixture (gradients flow through the model via the mixture's db features)
+    s = torch.sigmoid(model(mix_features['db'])[0]).float()
+
+    n_bins = s.shape[1]
+
+    # Probability that none of the harmonics explain the bin (noisy-OR of 1 - s/h), computed only
+    # over harmonics whose shift stays within the frequency axis
+    miss = torch.ones_like(s)
+    for h in harmonics:
+        offset = int(round(bins_per_octave * math.log2(h)))
+        if offset >= n_bins:
+            continue
+        miss = miss * (1 - _mix_octave_noisy_or10_shift_up(s, offset) / h)
 
     r = (1 - miss).clamp(eps, 1 - eps)
 

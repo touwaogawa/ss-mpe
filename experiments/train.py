@@ -90,6 +90,7 @@ def config():
         'mix_noisy_or10' : 0,
         'mix3_noisy_or10' : 0,
         'mix_noisy_or_skip2' : 0,
+        'mix_octave_noisy_or10' : 0,
         'hpss_noisy_or10' : 0
     }
 
@@ -131,6 +132,15 @@ def config():
     # order (see evaluate.py), using a fixed-seed generator so the same mixtures are reused across
     # checkpoints.
     mix_noisy_or_skip2_in_validation = False
+
+    # Whether to add multipliers['mix_octave_noisy_or10'] * mix_octave_noisy_or10_loss to the
+    # validation loss (loss/total on validation_criteria_set) used for checkpoint selection,
+    # learning-rate decay, and early stopping (see research/impl/imp55_own_mixoctavenoisyor10.md).
+    # Disabled (False) leaves validation loss/total unchanged, as with
+    # mix_noisy_or10_in_validation=False. The mixture used for this validation loss pairs each
+    # track with the previous one in iteration order (see evaluate.py), using a fixed-seed
+    # generator (gain and octave coin flip) so the same mixtures are reused across checkpoints.
+    mix_octave_noisy_or10_in_validation = False
 
     # Whether to add multipliers['hpss_noisy_or10'] * hpss_noisy_or10_loss to the validation loss
     # (loss/total on validation_criteria_set) used for checkpoint selection, learning-rate decay,
@@ -480,7 +490,7 @@ def write_eq_tilt_apre(stats, path):
 
 @ex.automain
 def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, validation_stride, batch_size, n_secs, learning_rates,
-                multipliers, floor_noisy_or10_in_validation, floor_noisy_or10_focal_in_validation, mix_noisy_or10_in_validation, mix3_noisy_or10_in_validation, mix_noisy_or_skip2_in_validation, hpss_noisy_or10_in_validation, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
+                multipliers, floor_noisy_or10_in_validation, floor_noisy_or10_focal_in_validation, mix_noisy_or10_in_validation, mix3_noisy_or10_in_validation, mix_noisy_or_skip2_in_validation, hpss_noisy_or10_in_validation, mix_octave_noisy_or10_in_validation, mixture_shift, use_eq_tilt, eq_tilt_max_db, eq_type, eq_pointiness, use_clean_target, use_label_mixture, use_residual_target, distill_teacher_paths, use_mixed_input, multipliers_early, n_iterations_early, detach_targets, n_epochs_warmup,
                 validation_criteria_set, validation_criteria_metric, validation_criteria_maximize, n_epochs_late_start, n_epochs_decay, n_epochs_cooldown,
                 n_epochs_early_stop, gpu_ids, seed, sample_rate, hop_length, fmin, bins_per_octave,
                 n_bins, harmonics, n_workers, root_dir):
@@ -1102,6 +1112,16 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                     # Add the mix_noisy_or_skip2 loss to the total loss
                     total_loss += active['mix_noisy_or_skip2'] * mix_noisy_or_skip2_loss
 
+                if active['mix_octave_noisy_or10']:
+                    # Compute the losslab mix_octave_noisy_or10 loss for the batch (see
+                    # research/impl/imp55_own_mixoctavenoisyor10.md); checkpoint selection is
+                    # handled separately in evaluate.py (mix_octave_noisy_or10_in_validation)
+                    mix_octave_noisy_or10_loss = compute_mix_octave_noisy_or10_loss(model, audio, bins_per_octave)
+                    # Log the mix_octave_noisy_or10 loss for this batch
+                    writer.add_scalar('train/loss/mix_octave_noisy_or10', mix_octave_noisy_or10_loss.item(), batch_count)
+                    # Add the mix_octave_noisy_or10 loss to the total loss
+                    total_loss += active['mix_octave_noisy_or10'] * mix_octave_noisy_or10_loss
+
                 if active['hpss_noisy_or10']:
                     # Compute the losslab hpss_noisy_or10 loss for the batch (see
                     # research/impl/imp51_own_hpssnoisyor10.md); checkpoint selection is handled
@@ -1186,6 +1206,7 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                                                   mix_noisy_or10_in_validation=mix_noisy_or10_in_validation,
                                                                   mix3_noisy_or10_in_validation=mix3_noisy_or10_in_validation,
                                                                   mix_noisy_or_skip2_in_validation=mix_noisy_or_skip2_in_validation,
+                                                                  mix_octave_noisy_or10_in_validation=mix_octave_noisy_or10_in_validation,
                                                                   hpss_noisy_or10_in_validation=hpss_noisy_or10_in_validation)
 
                 # Make sure model is on correct device and switch to training mode
@@ -1272,6 +1293,7 @@ def train_model(ex_name, checkpoint_path, max_epochs, checkpoint_interval, valid
                                  mix_noisy_or10_in_validation=mix_noisy_or10_in_validation,
                                  mix3_noisy_or10_in_validation=mix3_noisy_or10_in_validation,
                                  mix_noisy_or_skip2_in_validation=mix_noisy_or_skip2_in_validation,
+                                 mix_octave_noisy_or10_in_validation=mix_octave_noisy_or10_in_validation,
                                  hpss_noisy_or10_in_validation=hpss_noisy_or10_in_validation)
 
         # Log the evaluation results for this dataset in metrics.json
